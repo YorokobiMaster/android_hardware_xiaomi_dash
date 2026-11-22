@@ -3,7 +3,6 @@
 
 PRODUCT_PACKAGES += \
     kernel \
-    kernel_recovery_load \
-    kernel_modules_vendor_ramdisk \
-    kernel_modules_vendor_dlkm \
-    kernel_modules_system_dlkm
+    kernel_recovery_load
+
+# The native module installers are added by file path in kernel/Android.mk.
