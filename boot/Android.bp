@@ -14,7 +14,7 @@ cc_binary {
 genrule {
     name: "usb_options_file",
     srcs: ["modules.options"],
-    out: ["modules.options"],
+    out: ["usb-modules.options"],
     // A linked source view must still give the prebuilt installer a regular file.
     cmd: "cat $(in) > $(out)",
 }
