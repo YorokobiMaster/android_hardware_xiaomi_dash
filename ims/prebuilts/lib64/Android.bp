@@ -36,9 +36,9 @@ cc_prebuilt_library_shared {
         "libimsma_rtp",
         "liblog",
         "libmedia",
+        "libmtk_vt_sink",
         "libnetd_client",
         "libsignal",
-        "libsink",
         "libsource",
         "libstagefright",
         "libstagefright_foundation",
@@ -163,7 +163,8 @@ cc_prebuilt_library_shared {
 }
 
 cc_prebuilt_library_shared {
-    name: "libsink",
+    name: "libmtk_vt_sink",
+    stem: "libsink",
     defaults: ["mtk-ims-prebuilt-defaults"],
     srcs: ["libsink.so"],
     shared_libs: [
