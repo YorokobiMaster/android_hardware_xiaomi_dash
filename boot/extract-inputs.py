@@ -77,15 +77,20 @@ def extract_vendor_fstab(image_dir):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Extract dash OS4 boot inputs. Run from an Android source root; "
-                    "requires lz4 and cpio.",
+        description="Extract dash OS4 boot inputs and the runtime fstab. "
+                    "Run from an Android source root; requires lz4 and cpio, "
+                    "plus dump.erofs for the runtime fstab.",
     )
     parser.add_argument("image_dir", type=Path,
-                        help="factory image directory containing vendor_boot.img and vbmeta_vendor.img")
+                        help="factory image directory containing vendor_boot.img, vbmeta_vendor.img, "
+                             "and vendor.img (unless --boot-only is used)")
     parser.add_argument("vendor_dir", type=Path, nargs="?", default=Path("vendor/xiaomi/dash"),
                         help="destination (default: vendor/xiaomi/dash)")
-    parser.add_argument("--with-storage", action="store_true",
-                        help="also extract the runtime fstab from vendor.img (requires dump.erofs)")
+    storage = parser.add_mutually_exclusive_group()
+    storage.add_argument("--boot-only", action="store_true",
+                         help="extract only from vendor_boot.img and vbmeta_vendor.img")
+    storage.add_argument("--with-storage", action="store_true",
+                         help="extract the runtime fstab from vendor.img (already the default)")
     args = parser.parse_args()
 
     unpacker = Path("system/tools/mkbootimg/unpack_bootimg.py")
@@ -94,7 +99,7 @@ def main():
     try:
         with TemporaryDirectory(prefix="dash-boot-") as work:
             inputs = extract_inputs(args.image_dir, unpacker, Path(work))
-            if args.with_storage:
+            if not args.boot_only:
                 inputs["storage/fstab.mt6991"] = extract_vendor_fstab(args.image_dir)
 
         # Extract and validate everything before touching any existing input.
