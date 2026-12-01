@@ -108,9 +108,14 @@ final class DashAmbientEstimator {
     Decision onMain(long time, MainState main, boolean initial) {
         if (!main.valid()) return Decision.none();
         if (initial || mSelected == INVALID) {
-            if (mSelected == INVALID || mAssistFastLux < 0 || main.fast() >= mAssistFastLux) {
+            if (!mAssistValid || main.fast() >= mAssistFastLux) {
                 select(MAIN, time, "main-init");
                 return new Decision(MAIN, main.fast(), true, false, main.fast(), "main-init");
+            }
+            // A valid assist sample can arrive before ABC's first main sample.
+            if (mSelected != ASSIST) {
+                select(ASSIST, time, "assist-init");
+                return new Decision(ASSIST, mAssistFastLux, true, true, Float.NaN, "assist-init");
             }
             return new Decision(MAIN, main.fast(), false, false, main.fast(),
                     "main-init-assist");
