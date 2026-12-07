@@ -28,6 +28,8 @@ public final class LedCore {
 
     private LedCore(Context context) {
         Aw21024Backend backend = new Aw21024Backend();
+        // A previous process may have left an autonomous pattern running.
+        backend.submitOff();
         mArbiter = new LedArbiter(backend, backend.handler(),
                 context.getSystemService(AlarmManager.class));
         mArbiter.setOutputEnabled(DashLedPrefs.isMasterEnabled(context));

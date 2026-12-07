@@ -10,6 +10,8 @@ import android.content.Context;
 import android.os.Handler;
 import android.os.Looper;
 
+import java.util.Arrays;
+
 /** Each broadcast producer replaces only its own pulse. */
 final class TimedLedPulse {
     private final int mCategory;
@@ -30,7 +32,9 @@ final class TimedLedPulse {
 
         mArbiter = LedCore.get(context).arbiter();
         mSession = mArbiter.acquire(mCategory);
-        mArbiter.setFrame(mSession, colors, brightness);
+        int[] levels = new int[colors.length];
+        Arrays.fill(levels, brightness);
+        mArbiter.setFrame(mSession, colors, levels);
         mPendingResult = pendingResult;
 
         LedArbiter.Session session = mSession;

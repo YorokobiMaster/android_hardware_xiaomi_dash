@@ -12,35 +12,25 @@ import android.os.Binder;
 import android.os.IBinder;
 import android.os.Process;
 import android.os.RemoteException;
+import android.util.SparseArray;
 
-import java.util.ArrayList;
-import java.util.List;
-
-import me.sandai.dashled.aidl.DashLedCapabilities;
-import me.sandai.dashled.aidl.DashLedEffect;
 import me.sandai.dashled.aidl.DashLedFrame;
-import me.sandai.dashled.aidl.IDashLedManager;
+import me.sandai.dashled.aidl.DashLedInfo;
+import me.sandai.dashled.aidl.IDashLed;
 import me.sandai.dashled.aidl.IDashLedSession;
 
 public class DashLedService extends Service {
-
-    private static final int MAX_EFFECT_PERIOD_MS = 60_000;
-
-    private LedArbiter mArbiter;
-    private final List<SessionBinder> mLiveSessions = new ArrayList<>();
+    private static final String CONTROL = "me.sandai.dashled.permission.CONTROL";
+    private final SparseArray<SessionBinder> mSessions = new SparseArray<>();
+    private boolean mDestroyed;
 
     private final SharedPreferences.OnSharedPreferenceChangeListener mGrantListener =
             (prefs, key) -> {
-                if (!DashLedPrefs.KEY_ALLOWED_CLIENTS.equals(key)) {
-                    return;
-                }
-                final List<SessionBinder> snapshot;
-                synchronized (mLiveSessions) {
-                    snapshot = new ArrayList<>(mLiveSessions);
-                }
-                for (SessionBinder session : snapshot) {
-                    if (!DashLedPrefs.isClientAllowed(this, session.mOwnerUid)) {
-                        session.doRelease();
+                if (!DashLedPrefs.KEY_ALLOWED_CLIENTS.equals(key)) return;
+                synchronized (mSessions) {
+                    for (int i = mSessions.size() - 1; i >= 0; i--) {
+                        SessionBinder lease = mSessions.valueAt(i);
+                        if (!isAllowed(lease.uid)) lease.releaseLocked(false);
                     }
                 }
             };
@@ -48,7 +38,6 @@ public class DashLedService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
-        mArbiter = LedCore.get(this).arbiter();
         DashLedPrefs.registerOnChangeListener(this, mGrantListener);
     }
 
@@ -59,163 +48,176 @@ public class DashLedService extends Service {
 
     @Override
     public void onDestroy() {
+        synchronized (mSessions) {
+            mDestroyed = true;
+            for (int i = mSessions.size() - 1; i >= 0; i--) {
+                mSessions.valueAt(i).releaseLocked(false);
+            }
+        }
         DashLedPrefs.unregisterOnChangeListener(this, mGrantListener);
-        final List<SessionBinder> snapshot;
-        synchronized (mLiveSessions) {
-            snapshot = new ArrayList<>(mLiveSessions);
-        }
-        for (SessionBinder session : snapshot) {
-            session.doRelease();
-        }
         super.onDestroy();
     }
 
-    private final IDashLedManager.Stub mManager = new IDashLedManager.Stub() {
-        @Override
-        public int getApiVersion() {
-            return API_VERSION;
-        }
+    private int callingUid() {
+        int uid = Binder.getCallingUid();
+        enforceCallingOrSelfPermission(CONTROL, "DashLED control permission required");
+        return uid;
+    }
 
-        @Override
-        public DashLedCapabilities getCapabilities() {
-            DashLedCapabilities caps = new DashLedCapabilities();
-            caps.apiVersion = API_VERSION;
-            caps.zoneCount = Aw21024Backend.ZONE_COUNT;
-            caps.rgbSupported = true;
-            caps.brightnessSupported = true;
-            caps.hardwareBreathingSupported = true;
-            caps.hardwareGradientSupported = false;
-            caps.minFrameIntervalMs = Aw21024Backend.MIN_FRAME_INTERVAL_MS;
-            return caps;
-        }
-
-        @Override
-        public IDashLedSession acquireSession(int category, IBinder clientToken) {
-            int uid = Binder.getCallingUid();
-            if (uid != Process.myUid()) {
-                if (category != CATEGORY_THIRD_PARTY) {
-                    throw new SecurityException("category reserved for built-in producers");
-                }
-                enforceClientAllowed(uid);
-                if (clientToken == null) {
-                    throw new IllegalArgumentException(
-                            "clientToken required so client death releases the session");
-                }
-            }
-            return new SessionBinder(mArbiter.acquire(category), uid, clientToken);
-        }
-    };
-
-    private void enforceClientAllowed(int uid) {
-        final long token = Binder.clearCallingIdentity();
+    private boolean isAllowed(int uid) {
+        long token = Binder.clearCallingIdentity();
         try {
-            if (DashLedPrefs.isClientAllowed(this, uid)) {
-                return;
-            }
+            return DashLedPrefs.isClientAllowed(this, uid);
         } finally {
             Binder.restoreCallingIdentity(token);
         }
-        throw new SecurityException("grant this app in Settings > Notifications > "
-                + "LED apertures > Apps allowed to control the ring light first");
     }
 
-    private final class SessionBinder extends IDashLedSession.Stub
-            implements IBinder.DeathRecipient {
-        private final LedArbiter.Session mSession;
-        private final int mOwnerUid;
-        private final IBinder mClientToken;
-        private boolean mReleased;
+    private void requireGrant(int uid) {
+        if (!isAllowed(uid)) throw new SecurityException("Enable this app in DashLED settings");
+    }
 
-        SessionBinder(LedArbiter.Session session, int ownerUid, IBinder clientToken) {
-            mSession = session;
-            mOwnerUid = ownerUid;
-            mClientToken = clientToken;
-            // Do not let binderDied release us before registration finishes.
-            synchronized (this) {
-                if (clientToken != null) {
-                    try {
-                        clientToken.linkToDeath(this, 0);
-                    } catch (RemoteException e) {
-                        mArbiter.release(session);
-                        throw new IllegalStateException("client token is already dead");
-                    }
+    private final IDashLed.Stub mManager = new IDashLed.Stub() {
+        @Override
+        public DashLedInfo getInfo() {
+            int uid = callingUid();
+            DashLedInfo info = new DashLedInfo();
+            info.apiVersion = API_VERSION;
+            info.zoneCount = Aw21024Backend.ZONE_COUNT;
+            info.minFrameIntervalMs = Aw21024Backend.MIN_FRAME_INTERVAL_MS;
+            info.granted = isAllowed(uid);
+            info.masterEnabled = DashLedPrefs.isMasterEnabled(DashLedService.this);
+            return info;
+        }
+
+        @Override
+        public IDashLedSession openSession(IBinder clientToken) {
+            int uid = callingUid();
+            synchronized (mSessions) {
+                requireGrant(uid);
+                if (mDestroyed) throw new IllegalStateException("Service destroyed");
+                if (clientToken == null
+                        || (uid != Process.myUid() && clientToken instanceof Binder)) {
+                    throw new IllegalArgumentException("Pass a Binder created in the client process");
                 }
-                synchronized (mLiveSessions) {
-                    mLiveSessions.add(this);
+                // LedCore initializes services and receiver registration as the host.
+                long identity = Binder.clearCallingIdentity();
+                try {
+                    LedArbiter arbiter = LedCore.get(DashLedService.this).arbiter();
+                    SessionBinder next = new SessionBinder(uid, clientToken, arbiter);
+                    try {
+                        clientToken.linkToDeath(next, 0);
+                    } catch (RemoteException e) {
+                        throw new IllegalStateException("Client token is already dead");
+                    }
+                    next.session = arbiter.acquire(LedArbiter.CATEGORY_THIRD_PARTY);
+                    SessionBinder old = mSessions.get(uid);
+                    if (old != null) old.releaseLocked(false);
+                    mSessions.put(uid, next);
+                    return next;
+                } finally {
+                    Binder.restoreCallingIdentity(identity);
                 }
             }
         }
+    };
 
-        private void checkOwner() {
-            if (Binder.getCallingUid() != mOwnerUid) {
-                throw new SecurityException("session is owned by uid " + mOwnerUid);
-            }
+    private static int[] zones(int[] values) {
+        if (values == null || values.length != Aw21024Backend.ZONE_COUNT) {
+            throw new IllegalArgumentException("Expected four zone values");
+        }
+        return values.clone();
+    }
+
+    private static int[] rgb(int[] values) {
+        int[] copy = zones(values);
+        for (int i = 0; i < copy.length; i++) copy[i] &= 0xffffff;
+        return copy;
+    }
+
+    private final class SessionBinder extends IDashLedSession.Stub implements IBinder.DeathRecipient {
+        final int uid;
+        final IBinder token;
+        final LedArbiter arbiter;
+        LedArbiter.Session session;
+
+        SessionBinder(int uid, IBinder token, LedArbiter arbiter) {
+            this.uid = uid;
+            this.token = token;
+            this.arbiter = arbiter;
+        }
+
+        private void requireOwner() {
+            if (callingUid() != uid) throw new SecurityException("Session belongs to another UID");
+        }
+
+        private void requireLive() {
+            if (mSessions.get(uid) != this) throw new IllegalStateException("Session closed");
         }
 
         @Override
         public void setFrame(DashLedFrame frame) {
-            checkOwner();
-            enforceClientAllowed(mOwnerUid);
-            if (frame == null || frame.colors == null
-                    || frame.colors.length != Aw21024Backend.ZONE_COUNT) {
-                throw new IllegalArgumentException(
-                        "frame needs exactly " + Aw21024Backend.ZONE_COUNT + " zone colors");
+            requireOwner();
+            synchronized (mSessions) {
+                requireGrant(uid);
+                requireLive();
+                if (frame == null) throw new IllegalArgumentException("Frame required");
+                int[] colors = rgb(frame.colors);
+                int[] levels = zones(frame.brightness);
+                for (int level : levels) {
+                    if (level < 0 || level > 255) {
+                        throw new IllegalArgumentException("Brightness outside 0..255");
+                    }
+                }
+                arbiter.setFrame(session, colors, levels);
             }
-            mArbiter.setFrame(mSession, frame.colors,
-                    Math.max(0, Math.min(255, frame.brightness)));
         }
 
         @Override
-        public void playEffect(DashLedEffect effect) {
-            checkOwner();
-            enforceClientAllowed(mOwnerUid);
-            if (effect == null || effect.colors == null
-                    || effect.colors.length != Aw21024Backend.ZONE_COUNT) {
-                throw new IllegalArgumentException(
-                        "effect needs exactly " + Aw21024Backend.ZONE_COUNT + " zone colors");
+        public void playBreath(int[] colors, int peakBrightness, int periodMs, int repeatCount) {
+            requireOwner();
+            synchronized (mSessions) {
+                requireGrant(uid);
+                requireLive();
+                if (peakBrightness < 1 || peakBrightness > 255
+                        || periodMs < Aw21024Backend.MIN_BPC_PERIOD_MS
+                        || periodMs > Aw21024Backend.MAX_BPC_PERIOD_MS
+                        || repeatCount < 0 || repeatCount > 255) {
+                    throw new IllegalArgumentException("Invalid peak, period or repeat count");
+                }
+                arbiter.playBreath(session, rgb(colors), peakBrightness, periodMs, repeatCount);
             }
-            if (effect.type != DashLedEffect.TYPE_BREATH) {
-                throw new IllegalArgumentException("unknown effect type " + effect.type);
-            }
-            if (effect.periodMs <= 0 || effect.periodMs > MAX_EFFECT_PERIOD_MS) {
-                throw new IllegalArgumentException(
-                        "periodMs must be in 1.." + MAX_EFFECT_PERIOD_MS);
-            }
-            effect.brightness = Math.max(0, Math.min(255, effect.brightness));
-            mArbiter.playEffect(mSession, effect, null);
         }
 
         @Override
         public void clear() {
-            checkOwner();
-            mArbiter.clear(mSession);
+            requireOwner();
+            synchronized (mSessions) {
+                requireLive();
+                arbiter.clear(session);
+            }
         }
 
         @Override
-        public void release() {
-            checkOwner();
-            doRelease();
+        public void close() {
+            requireOwner();
+            synchronized (mSessions) {
+                releaseLocked(false);
+            }
         }
 
-        private void doRelease() {
-            synchronized (this) {
-                if (mReleased) {
-                    return;
-                }
-                mReleased = true;
-            }
-            synchronized (mLiveSessions) {
-                mLiveSessions.remove(this);
-            }
-            if (mClientToken != null) {
-                mClientToken.unlinkToDeath(this, 0);
-            }
-            mArbiter.release(mSession);
+        private void releaseLocked(boolean died) {
+            if (mSessions.get(uid) != this) return;
+            mSessions.remove(uid);
+            if (!died) token.unlinkToDeath(this, 0);
+            arbiter.release(session);
         }
 
         @Override
         public void binderDied() {
-            doRelease();
+            synchronized (mSessions) {
+                releaseLocked(true);
+            }
         }
     }
 }

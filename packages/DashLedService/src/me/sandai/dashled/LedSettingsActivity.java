@@ -42,6 +42,7 @@ public class LedSettingsActivity extends CollapsingToolbarBaseActivity {
     public static class LedSettingsFragment extends SettingsBasePreferenceFragment
             implements Preference.OnPreferenceChangeListener {
 
+        private boolean mOpenedAppAccess;
         private MainSwitchPreference mMaster;
         private SwitchPreferenceCompat mNotifEnabled;
         private ListPreference mNotifColor;
@@ -81,6 +82,11 @@ public class LedSettingsActivity extends CollapsingToolbarBaseActivity {
             LedCore.get(requireContext()).arbiter().onWake();
             refresh();
             refreshAppAccess();
+            if (!mOpenedAppAccess && "me.sandai.dashled.action.SETTINGS".equals(
+                    requireActivity().getIntent().getAction())) {
+                mOpenedAppAccess = true;
+                getListView().post(() -> scrollToPreference(mAppAccess));
+            }
         }
 
         private void refresh() {

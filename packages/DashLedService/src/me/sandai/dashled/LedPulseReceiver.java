@@ -11,8 +11,6 @@ import android.content.Intent;
 
 import java.util.Arrays;
 
-import me.sandai.dashled.aidl.IDashLedManager;
-
 /** Signature-protected, producer-neutral entry point for a short ring pulse. */
 public final class LedPulseReceiver extends BroadcastReceiver {
 
@@ -27,7 +25,7 @@ public final class LedPulseReceiver extends BroadcastReceiver {
     private static final int DEFAULT_DURATION_MS = 300;
     private static final int MAX_DURATION_MS = 10_000;
     private static final TimedLedPulse sPulse =
-            new TimedLedPulse(IDashLedManager.CATEGORY_THIRD_PARTY);
+            new TimedLedPulse(LedArbiter.CATEGORY_THIRD_PARTY);
 
     @Override
     public void onReceive(Context context, Intent intent) {

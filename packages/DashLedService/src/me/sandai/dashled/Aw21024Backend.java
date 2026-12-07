@@ -14,12 +14,11 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
-import java.util.function.LongSupplier;
 
 /**
  * Serialized, rate-limited writer for /sys/class/leds/aw21024_led.
  *
- * Register semantics verified on-device (docs/hardware.md): per channel k,
+ * In direct mode, per channel k,
  * COL (0x4a+k) is the DC current and carries the color mix, BR (0x01+2k) is
  * the PWM duty and carries brightness. Zone i drives chip pixel i+3, i.e.
  * channels 3*(i+3) .. 3*(i+3)+2 in R, G, B order.
@@ -65,10 +64,9 @@ public final class Aw21024Backend {
             2100, 2600, 3100, 4200, 5200, 6200, 7300, 8300};
     /** T1/T3 nibble 0 is not 0 ms on this chip; the datasheet says 40 ms. */
     private static final int HOLD_ZERO_MS = 40;
-    private static final int BPC_CLEANUP_MARGIN_MS = 500;
-    private static final int MIN_BPC_PERIOD_MS = 2;
+    static final int MIN_BPC_PERIOD_MS = 340;
+    static final int MAX_BPC_PERIOD_MS = 16680;
 
-    private final Object mLock = new Object();
     private final Handler mHandler;
     private final NodeWriter mWriter;
 
@@ -76,18 +74,26 @@ public final class Aw21024Backend {
         void write(String path, String value) throws IOException;
     }
 
+    interface Write {
+        void run() throws IOException;
+    }
+
+    interface PlaybackWindow {
+        long remainingMs();
+        // Check the generation and budget, issue PATGO and anchor the run atomically.
+        boolean tryStart(long durationMs, Write patgo) throws IOException;
+        void failed();
+    }
+
+    // Accessed only on the LED thread.
     private boolean mPowered;
     private boolean mBpcActive;
+    private int[] mLastColors;
+    private int[] mLastLevels;
+
+    // Protected by this backend's monitor. No hardware I/O or arbiter callback under it.
     private long mLastFlushUptimeMs;
-    private boolean mFlushScheduled;
-    private int[] mPendingColors;
-    private int mPendingBrightness;
-    private boolean mPendingOff;
-    private int mPendingPeriodMs;
-    private int mPendingRepeatCount;
-    private Runnable mPendingStarted;
-    private Runnable mPendingFailed;
-    private LongSupplier mPendingBudget;
+    private Runnable mPending;
 
     public Aw21024Backend() {
         this(createHandler(), Aw21024Backend::writeSysfsNode);
@@ -110,312 +116,189 @@ public final class Aw21024Backend {
         return mHandler;
     }
 
-    /** Latest frame wins; intermediate frames submitted inside one coalescing
-     *  window are dropped without touching the hardware. */
-    public void submitFrame(int[] colors, int brightness) {
-        synchronized (mLock) {
-            mPendingColors = colors.clone();
-            mPendingBrightness = brightness;
-            mPendingOff = false;
-            mPendingPeriodMs = 0;
-            mPendingStarted = null;
-            mPendingFailed = null;
-            mPendingBudget = null;
-            scheduleFlushLocked();
-        }
+    // The arbiter submits immutable frame snapshots. Intermediate frames in a
+    // coalescing window never touch the hardware.
+    void submitFrame(int[] colors, int[] levels, Runnable failed) {
+        submit(() -> {
+            if (!mPowered || mBpcActive) powerOn();
+            applyFrame(colors, levels);
+        }, failed);
     }
 
-    public void submitOff() {
-        synchronized (mLock) {
-            mPendingColors = null;
-            mPendingOff = true;
-            mPendingPeriodMs = 0;
-            mPendingStarted = null;
-            mPendingFailed = null;
-            mPendingBudget = null;
-            scheduleFlushLocked();
-        }
+    void submitOff() {
+        submit(this::powerOff, null);
     }
 
-    private void scheduleFlushLocked() {
-        if (mFlushScheduled) {
-            return;
-        }
-        mFlushScheduled = true;
-        long delay = Math.max(0,
-                mLastFlushUptimeMs + MIN_FRAME_INTERVAL_MS - SystemClock.uptimeMillis());
-        mHandler.postDelayed(mFlushRunnable, delay);
+    void submitBreath(int[] colors, int peak, int periodMs, int repeats,
+            boolean fitTempo, PlaybackWindow window) {
+        submit(() -> {
+            if (!startBpc(colors, peak, periodMs, repeats, fitTempo, window)) window.failed();
+        }, window::failed);
     }
 
-    private final Runnable mFlushRunnable = this::flush;
+    private synchronized void submit(Write write, Runnable failed) {
+        if (mPending == null) {
+            mHandler.postAtTime(this::flush, mLastFlushUptimeMs + MIN_FRAME_INTERVAL_MS);
+        }
+        mPending = () -> {
+            try {
+                write.run();
+            } catch (IOException e) {
+                invalidateShadow();
+                mPowered = false;
+                mBpcActive = false;
+                Log.e(TAG, "sysfs write failed", e);
+                if (failed != null) failed.run();
+            }
+        };
+    }
 
     private void flush() {
-        final int[] colors;
-        final int brightness;
-        final boolean off;
-        final int periodMs;
-        final int repeatCount;
-        final Runnable started;
-        final Runnable failed;
-        final LongSupplier budget;
-        synchronized (mLock) {
-            mFlushScheduled = false;
+        Runnable write;
+        synchronized (this) {
             mLastFlushUptimeMs = SystemClock.uptimeMillis();
-            colors = mPendingColors;
-            brightness = mPendingBrightness;
-            off = mPendingOff;
-            periodMs = mPendingPeriodMs;
-            repeatCount = mPendingRepeatCount;
-            started = mPendingStarted;
-            failed = mPendingFailed;
-            budget = mPendingBudget;
-            mPendingColors = null;
-            mPendingOff = false;
-            mPendingPeriodMs = 0;
-            mPendingStarted = null;
-            mPendingFailed = null;
-            mPendingBudget = null;
-            if (colors == null && !off) {
-                return;
-            }
+            write = mPending;
+            mPending = null;
         }
-        try {
-            if (off) {
-                powerOff();
-            } else if (periodMs > 0) {
-                if (startBpc(colors, brightness, periodMs, repeatCount, budget)) {
-                    if (started != null) {
-                        started.run();
-                    }
-                } else {
-                    failed.run();
-                }
-            } else {
-                if (!mPowered || mBpcActive) {
-                    powerOn();
-                }
-                mBpcActive = false;
-                applyFrame(colors, brightness);
-            }
-        } catch (IOException e) {
-            mPowered = false;
-            mBpcActive = false;
-            Log.e(TAG, "sysfs write failed", e);
-            if (failed != null) {
-                failed.run();
-            }
-        }
+        write.run();
+    }
+
+    private void invalidateShadow() {
+        mLastColors = null;
+        mLastLevels = null;
     }
 
     private void powerOn() throws IOException {
-        // No run=0 here: it replays the 62-register led_off array in the
-        // driver, which can take seconds when this process sits in a cached
-        // cgroup. The hwen cycle below fully resets the chip anyway.
+        invalidateShadow();
+        // Reset already leaves BPC mode. run=0 would replay the 60-register off table.
         writeNode(NODE_HWEN, "0");
         SystemClock.sleep(10);
         writeNode(NODE_HWEN, "1");
         writeReg(REG_GCCR, 0x80);
         writeReg(REG_GCFG0, 0);
-        writeReg(REG_GCOLDIS, 1);
+        writeReg(REG_GCOLDIS, 0x10);
         writeReg(REG_RGBMD, 0);
         mPowered = true;
+        mBpcActive = false;
     }
 
     private void powerOff() throws IOException {
-        if (mBpcActive) {
-            // BPC never programmed the BR registers; dropping hwen stops the
-            // pattern and skips the 85-write normal shutdown.
-            writeNode(NODE_HWEN, "0");
-        } else {
-            for (int k = 0; k < CHANNEL_COUNT; k++) {
-                writeReg(0x01 + 2 * k, 0);
+        invalidateShadow();
+        try {
+            if (mPowered && !mBpcActive) {
+                for (int k = 0; k < CHANNEL_COUNT; k++) writeReg(0x01 + 2 * k, 0);
+                writeReg(REG_UPDATE, 0);
+                writeNode(NODE_RUN, "0");
             }
-            writeReg(REG_UPDATE, 0);
-            writeNode(NODE_RUN, "0");
+        } finally {
             writeNode(NODE_HWEN, "0");
         }
         mPowered = false;
         mBpcActive = false;
     }
 
-    /**
-     * One-shot handoff to the chip's autonomous pattern controller: after this
-     * sequence the LED breathes with no further CPU involvement, across deep
-     * sleep. Register order is documented in docs/hardware.md.
-     */
-    public void submitBpcBreath(int[] colors, int brightness, int periodMs, int repeatCount,
-            Runnable onStarted, Runnable onFailed) {
-        submitBpcBreathWithin(colors, brightness, periodMs, repeatCount, null,
-                onStarted, onFailed);
-    }
+    private boolean startBpc(int[] colors, int peak, int periodMs, int repeats,
+            boolean fitTempo, PlaybackWindow window) throws IOException {
+        invalidateShadow();
+        int originalRamp = nearestRamp(periodMs);
+        long cycle = cycleMs(originalRamp);
+        long minSlot = fitTempo ? MIN_BPC_PERIOD_MS : cycle;
+        if (window.remainingMs() < minSlot) return false;
 
-    void submitBpcBreathWithin(int[] colors, int brightness, int periodMs, int repeatCount,
-            LongSupplier budget, Runnable onStarted, Runnable onFailed) {
-        synchronized (mLock) {
-            mPendingColors = colors.clone();
-            mPendingBrightness = brightness;
-            mPendingOff = false;
-            mPendingPeriodMs = periodMs;
-            mPendingRepeatCount = repeatCount;
-            mPendingStarted = onStarted;
-            mPendingFailed = onFailed;
-            mPendingBudget = budget;
-            scheduleFlushLocked();
-        }
-    }
-
-    private boolean startBpc(int[] colors, int brightness, int periodMs, int repeatCount,
-            LongSupplier budget) throws IOException {
-        long minCycleMs = estimateBpcCycleMs(MIN_BPC_PERIOD_MS);
-        if (budget != null && budget.getAsLong() < minCycleMs) {
-            return false;
-        }
-        brightness = Math.max(0, Math.min(255, brightness));
-
+        // Even an abandoned setup is a barrier: the next direct frame must reset.
+        mBpcActive = true;
         writeNode(NODE_HWEN, "0");
         SystemClock.sleep(10);
         writeNode(NODE_HWEN, "1");
         writeReg(REG_GCCR, 0x80);
-        writeReg(REG_PATGO, 0x00);
-        writeReg(REG_FADEH, brightness);
-        writeReg(REG_FADEL, 0x00);
+        writeReg(REG_PATGO, 0);
+        writeReg(REG_FADEH, peak);
+        writeReg(REG_FADEL, 0);
         boolean uniform = true;
         for (int zone = 1; zone < ZONE_COUNT; zone++) {
-            if (colors[zone] != colors[0]) {
-                uniform = false;
-                break;
-            }
+            if (colors[zone] != colors[0]) uniform = false;
         }
         if (uniform) {
             writeReg(REG_GCOLR, (colors[0] >> 16) & 0xff);
             writeReg(REG_GCOLG, (colors[0] >> 8) & 0xff);
             writeReg(REG_GCOLB, colors[0] & 0xff);
-            writeReg(REG_GCOLDIS, 0x00);
+            writeReg(REG_GCOLDIS, 0);
         } else {
-            // Verified on-device: in pattern mode GCOLDIS is AC bit 4, per the
-            // datasheet; the per-channel COLs then carry each zone's color.
             for (int zone = 0; zone < ZONE_COUNT; zone++) {
-                int pixel = zone + 3;
-                int[] components = {(colors[zone] >> 16) & 0xff,
-                        (colors[zone] >> 8) & 0xff, colors[zone] & 0xff};
                 for (int c = 0; c < 3; c++) {
-                    writeReg(0x4a + 3 * pixel + c, components[c]);
+                    writeReg(0x4a + 3 * (zone + 3) + c, component(colors[zone], c));
                 }
             }
             writeReg(REG_GCOLDIS, 0x10);
         }
         writeReg(REG_GCFG0, BPC_ZONE_MASK);
-        // A budget can expire during setup. The next frame still needs to
-        // leave BPC mode even when this pattern never reaches PATGO.
-        mBpcActive = true;
-        if (budget != null) {
-            // Snapshot after sysfs setup so queuing and reset latency do not buy extra time.
-            long remainingMs = budget.getAsLong();
-            if (remainingMs < minCycleMs) {
-                return false;
+
+        // Refit if register I/O crossed a whole-cycle boundary. A failed
+        // generation check returns zero remaining, so it never starts stale work.
+        while (true) {
+            long remaining = window.remainingMs();
+            if (remaining < minSlot) return false;
+            int count = repeats;
+            int ramp = originalRamp;
+            if (fitTempo) {
+                // Built-in notifications alone may shorten the remaining cycle slots.
+                count = (int) Math.min(repeats, Math.min((remaining + cycle - 1) / cycle,
+                        remaining / MIN_BPC_PERIOD_MS));
+                while (cycleMs(ramp) > remaining / count) ramp--;
+            } else if (repeats != 0) {
+                count = (int) Math.min(repeats, remaining / cycle);
             }
-            long originalCycleMs = estimateBpcCycleMs(periodMs);
-            repeatCount = (int) Math.min(repeatCount,
-                    (remainingMs + originalCycleMs - 1) / originalCycleMs);
-            repeatCount = (int) Math.min(repeatCount, remainingMs / minCycleMs);
-            periodMs = fitBpcPeriodMs(periodMs, remainingMs / repeatCount);
-        }
-        int rise = quantizeTimerNibble(periodMs / 2);
-        int fall = quantizeTimerNibble(periodMs - periodMs / 2);
-        writeReg(REG_PATT0, (rise << 4) | 0x00);
-        writeReg(REG_PATT1, (fall << 4) | 0x00);
-        writeReg(REG_PATT2, 0x00);
-        writeReg(REG_PATT3, repeatCount > 0 ? repeatCount : 0);
-        writeReg(REG_PATCFG, 0x07);
-        if (budget != null) {
-            // If the final register writes stalled, don't start a pattern
-            // that would now outlast the original cleanup deadline.
-            long remainingMs = budget.getAsLong();
-            if (remainingMs <= 0
-                    || estimateBpcCycleMs(periodMs) * repeatCount
-                            > remainingMs + BPC_CLEANUP_MARGIN_MS) {
-                return false;
+            writeReg(REG_PATT0, ramp << 4);
+            writeReg(REG_PATT1, ramp << 4);
+            writeReg(REG_PATT2, 0);
+            writeReg(REG_PATT3, count);
+            writeReg(REG_PATCFG, 0x07);
+            if (window.tryStart(cycleMs(ramp) * count, () -> writeReg(REG_PATGO, 1))) {
+                mPowered = true;
+                return true;
             }
         }
-        writeReg(REG_PATGO, 0x01);
-        mPowered = true;
-        return true;
     }
 
-    /** True when a triangle breath of this shape can run on the chip: both
-     *  ramps must land on a non-zero quantization step. */
-    static boolean isBreathHardwareCompatible(int periodMs, int brightness) {
-        if (brightness <= 0) {
-            return false;
+    private static int nearestRamp(int periodMs) {
+        int best = 1;
+        for (int i = 2; i < TIMER_MS.length; i++) {
+            if (Math.abs(cycleMs(i) - periodMs) <= Math.abs(cycleMs(best) - periodMs)) best = i;
         }
-        return quantizeTimerNibble(periodMs / 2) > 0
-                && quantizeTimerNibble(periodMs - periodMs / 2) > 0;
+        return best;
     }
 
-    static long estimateBpcCycleMs(int periodMs) {
-        int rise = quantizeTimerNibble(periodMs / 2);
-        int fall = quantizeTimerNibble(periodMs - periodMs / 2);
-        return TIMER_MS[rise] + HOLD_ZERO_MS + TIMER_MS[fall] + HOLD_ZERO_MS;
+    private static int cycleMs(int ramp) {
+        return 2 * (TIMER_MS[ramp] + HOLD_ZERO_MS);
     }
 
-    /** Upper-bound wall time of a finite hardware breath, with margin. The
-     *  chip self-stops; this only schedules the arbiter's cleanup callback. */
-    static long estimateBpcDurationMs(int periodMs, int repeatCount) {
-        return estimateBpcCycleMs(periodMs) * repeatCount + BPC_CLEANUP_MARGIN_MS;
+    static int estimateBpcCycleMs(int periodMs) {
+        return cycleMs(nearestRamp(periodMs));
     }
 
-    /** Longest encodable period that fits a cycle slot, including both holds. */
-    private static int fitBpcPeriodMs(int originalPeriodMs, long slotMs) {
-        int lo = MIN_BPC_PERIOD_MS;
-        int hi = originalPeriodMs;
-        while (lo < hi) {
-            int mid = lo + (hi - lo + 1) / 2;
-            if (estimateBpcCycleMs(mid) <= slotMs) {
-                lo = mid;
-            } else {
-                hi = mid - 1;
-            }
-        }
-        return lo;
+    private static int component(int color, int c) {
+        return (color >>> (16 - c * 8)) & 0xff;
     }
 
-    /** Mirrors the driver's midpoint rounding in period_store. -1 when the
-     *  value exceeds the largest step. */
-    private static int quantizeTimerNibble(int ms) {
-        if (ms <= 0) {
-            return 0;
-        }
-        if (ms <= TIMER_MS[1]) {
-            return 1;
-        }
-        if (ms > TIMER_MS[TIMER_MS.length - 1]) {
-            return -1;
-        }
-        int nibble = 1;
-        for (int i = 1; i < TIMER_MS.length; i++) {
-            int lo = TIMER_MS[i - 1];
-            int hi = TIMER_MS[i];
-            if (ms >= lo && ms <= hi) {
-                nibble = ms < (lo + hi) / 2 ? i - 1 : i;
-            }
-        }
-        return nibble;
-    }
-
-    private void applyFrame(int[] colors, int brightness) throws IOException {
-        brightness = Math.max(0, Math.min(255, brightness));
+    private void applyFrame(int[] colors, int[] levels) throws IOException {
+        boolean latch = false;
         for (int zone = 0; zone < ZONE_COUNT; zone++) {
-            int pixel = zone + 3;
-            int color = colors[zone];
-            int[] components = {
-                    (color >> 16) & 0xff, (color >> 8) & 0xff, color & 0xff};
+            boolean brChanged = mLastLevels == null || levels[zone] != mLastLevels[zone];
             for (int c = 0; c < 3; c++) {
-                int k = 3 * pixel + c;
-                writeReg(0x01 + 2 * k, brightness);
-                writeReg(0x4a + k, components[c]);
+                int k = 3 * (zone + 3) + c;
+                if (brChanged) {
+                    writeReg(0x01 + 2 * k, levels[zone]);
+                    latch = true;
+                }
+                int col = component(colors[zone], c);
+                if (mLastColors == null || col != component(mLastColors[zone], c)) {
+                    writeReg(0x4a + k, col);
+                }
             }
         }
-        writeReg(REG_UPDATE, 0);
+        if (latch) writeReg(REG_UPDATE, 0);
+        mLastLevels = levels;
+        mLastColors = colors;
     }
 
     private void writeReg(int addr, int value) throws IOException {

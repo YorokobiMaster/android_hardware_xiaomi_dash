@@ -19,6 +19,8 @@
         android:name="me.sandai.dashled.permission.TRIGGER_PULSE"
         android:protectionLevel="signature" />
 
+    <uses-permission android:name="me.sandai.dashled.permission.CONTROL" />
+
     <!-- The App access page scans installed packages for dashled client
          metadata; without this the package-visibility filter hides them. -->
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
@@ -37,6 +39,10 @@
             android:exported="true">
             <intent-filter>
                 <action android:name="com.android.settings.action.IA_SETTINGS" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="me.sandai.dashled.action.SETTINGS" />
+                <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
 
             <meta-data

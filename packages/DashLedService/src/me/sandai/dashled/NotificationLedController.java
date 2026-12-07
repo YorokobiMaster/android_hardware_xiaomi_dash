@@ -10,8 +10,6 @@ import android.service.notification.StatusBarNotification;
 
 import java.util.Arrays;
 
-import me.sandai.dashled.aidl.DashLedEffect;
-
 /** Built-in producer: short breathing pulse on all zones for eligible notification posts. */
 public final class NotificationLedController {
 
@@ -34,13 +32,6 @@ public final class NotificationLedController {
 
         int[] colors = new int[Aw21024Backend.ZONE_COUNT];
         Arrays.fill(colors, DashLedPrefs.getNotifColor(context));
-        DashLedEffect effect = new DashLedEffect();
-        effect.type = DashLedEffect.TYPE_BREATH;
-        effect.colors = colors;
-        effect.brightness = 255;
-        effect.periodMs = PERIOD_MS;
-        effect.repeatCount = REPEATS;
-
-        LedCore.get(context).arbiter().playNotification(effect);
+        LedCore.get(context).arbiter().playNotification(colors, 255, PERIOD_MS, REPEATS);
     }
 }

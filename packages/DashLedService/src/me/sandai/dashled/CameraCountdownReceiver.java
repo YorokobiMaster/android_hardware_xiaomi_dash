@@ -11,8 +11,6 @@ import android.content.Intent;
 
 import java.util.Arrays;
 
-import me.sandai.dashled.aidl.IDashLedManager;
-
 /** Built-in producer for the short white pulse on each camera countdown tick. */
 public final class CameraCountdownReceiver extends BroadcastReceiver {
 
@@ -24,7 +22,7 @@ public final class CameraCountdownReceiver extends BroadcastReceiver {
     private static final int MAX_DURATION_MS = 1_000;
     private static final int COLOR_WHITE = 0xFFFFFF;
     private static final TimedLedPulse sPulse =
-            new TimedLedPulse(IDashLedManager.CATEGORY_CAMERA_COUNTDOWN);
+            new TimedLedPulse(LedArbiter.CATEGORY_CAMERA_COUNTDOWN);
 
     @Override
     public void onReceive(Context context, Intent intent) {
