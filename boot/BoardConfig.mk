@@ -6,8 +6,13 @@ DASH_KERNEL_INPUTS := vendor/xiaomi/dash/kernel-inputs
 DASH_AVB_INPUTS := vendor/xiaomi/dash/avb
 
 BOARD_USES_GENERIC_KERNEL_IMAGE := true
-# Includes ACK ASB-2026-10-05_15-6.6.
+ifeq ($(DASH_KERNEL_PROFILE),official)
+# Prebuilt android15-6.6-2026-10_r3.
 BOOT_SECURITY_PATCH := 2026-10-01
+else
+# Source kernel includes ACK ASB-2026-12-07_15-6.6.
+BOOT_SECURITY_PATCH := 2026-12-01
+endif
 INIT_BOOT_SECURITY_PATCH := $(PLATFORM_SECURITY_PATCH)
 
 BOARD_BOOT_HEADER_VERSION := 4
