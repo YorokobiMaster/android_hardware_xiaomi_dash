@@ -34,7 +34,7 @@ BOARD_MKBOOTIMG_ARGS += --ramdisk_offset 0xa6f00000 --tags_offset 0x87c80000
 BOARD_MKBOOTIMG_ARGS += --dtb_offset 0x87c80000
 BOARD_MKBOOTIMG_INIT_ARGS += --header_version $(BOARD_INIT_BOOT_HEADER_VERSION)
 
-# YARP (2026-11-18) is packaged as a legacy LZ4 fragment.
+# YARP (2026-12-13) is packaged as a legacy LZ4 fragment.
 TARGET_NO_RECOVERY := true
 BOARD_MOVE_RECOVERY_RESOURCES_TO_VENDOR_BOOT := true
 BOARD_INCLUDE_RECOVERY_RAMDISK_IN_VENDOR_BOOT := true
