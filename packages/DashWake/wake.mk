@@ -6,4 +6,4 @@ PRODUCT_PACKAGES += \
     default-permissions-dashwake \
     privapp-permissions-dashwake
 
-DEVICE_PACKAGE_OVERLAYS += $(DASH_HARDWARE_PATH)/packages/DashWake/overlay
+DEVICE_PACKAGE_OVERLAYS += $(HARDWARE_PATH)/packages/DashWake/overlay

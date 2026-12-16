@@ -1,12 +1,11 @@
 # Copyright (C) 2026 YorokobiMaster
 # SPDX-License-Identifier: Apache-2.0
 
-DASH_HARDWARE_PATH ?= hardware/xiaomi/dash
-DASH_KERNEL_INPUTS := vendor/xiaomi/dash/kernel-inputs
-DASH_AVB_INPUTS := vendor/xiaomi/dash/avb
+# OS4.0.4.0.XPLCNXM ships the same fstab in vendor_boot and vendor.
+BOOT_PREBUILT_PATH := $(HARDWARE_PATH)/boot/prebuilts
 
 BOARD_USES_GENERIC_KERNEL_IMAGE := true
-ifeq ($(DASH_KERNEL_PROFILE),official)
+ifeq ($(KERNEL_PROFILE),official)
 # Prebuilt android15-6.6-2026-10_r3.
 BOOT_SECURITY_PATCH := 2026-10-01
 else
@@ -26,9 +25,8 @@ BOARD_KERNEL_BASE := 0x00000000
 BOARD_KERNEL_CMDLINE := bootopt=64S3,32N2,64N2
 BOARD_RAMDISK_USE_LZ4 := true
 
-# Stock OS4.0.4.0.XPLCNXM platform.dtb.
 BOARD_INCLUDE_DTB_IN_BOOTIMG := true
-BOARD_PREBUILT_DTBIMAGE_DIR := $(DASH_KERNEL_INPUTS)
+BOARD_PREBUILT_DTBIMAGE_DIR := $(BOOT_PREBUILT_PATH)
 BOARD_MKBOOTIMG_ARGS += --header_version $(BOARD_BOOT_HEADER_VERSION) --kernel_offset 0x80000000
 BOARD_MKBOOTIMG_ARGS += --ramdisk_offset 0xa6f00000 --tags_offset 0x87c80000
 BOARD_MKBOOTIMG_ARGS += --dtb_offset 0x87c80000
@@ -38,9 +36,9 @@ BOARD_MKBOOTIMG_INIT_ARGS += --header_version $(BOARD_INIT_BOOT_HEADER_VERSION)
 TARGET_NO_RECOVERY := true
 BOARD_MOVE_RECOVERY_RESOURCES_TO_VENDOR_BOOT := true
 BOARD_INCLUDE_RECOVERY_RAMDISK_IN_VENDOR_BOOT := true
-RECOVERY_RAMDISK_SOURCE ?= $(DASH_HARDWARE_PATH)/recovery/ramdisk.cpio.lz4
+RECOVERY_RAMDISK_SOURCE ?= $(HARDWARE_PATH)/recovery/ramdisk.cpio.lz4
 BOARD_VENDOR_RAMDISK_FRAGMENT.recovery.PREBUILT := $(RECOVERY_RAMDISK_SOURCE)
-TARGET_FS_CONFIG_GEN += $(DASH_HARDWARE_PATH)/boot/config.fs
+TARGET_FS_CONFIG_GEN += $(HARDWARE_PATH)/boot/config.fs
 
 BOARD_USES_VENDOR_DLKMIMAGE := true
 BOARD_USES_SYSTEM_DLKMIMAGE := true
@@ -58,4 +56,4 @@ BOARD_AVB_ENABLE := true
 BOARD_AVB_MAKE_VBMETA_IMAGE_ARGS += --set_hashtree_disabled_flag
 # LK checks the region property even when image authentication is bypassed.
 BOARD_AVB_MAKE_VBMETA_IMAGE_ARGS += --prop com.android.build.init_boot.sku:NATIVE
-BOARD_AVB_MAKE_VBMETA_IMAGE_ARGS += --include_descriptors_from_image $(DASH_AVB_INPUTS)/vbmeta_vendor.img
+BOARD_AVB_MAKE_VBMETA_IMAGE_ARGS += --include_descriptors_from_image $(BOOT_PREBUILT_PATH)/vbmeta_vendor.img

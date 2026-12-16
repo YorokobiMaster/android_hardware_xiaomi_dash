@@ -1,11 +1,9 @@
 # Copyright (C) 2026 YorokobiMaster
 # SPDX-License-Identifier: Apache-2.0
 
-DASH_HARDWARE_PATH ?= hardware/xiaomi/dash
+PRODUCT_SOONG_NAMESPACES += $(HARDWARE_PATH)
 
-PRODUCT_SOONG_NAMESPACES += $(DASH_HARDWARE_PATH)
-
-$(call inherit-product, $(DASH_HARDWARE_PATH)/storage/device.mk)
+$(call inherit-product, $(HARDWARE_PATH)/storage/device.mk)
 
 # Audio
 PRODUCT_PACKAGES += \
@@ -21,8 +19,8 @@ PRODUCT_PACKAGES += \
     DashDolby \
     PowerOffAlarm
 
-$(call inherit-product, $(DASH_HARDWARE_PATH)/packages/DashLedService/led.mk)
-$(call inherit-product, $(DASH_HARDWARE_PATH)/packages/DashWake/wake.mk)
+$(call inherit-product, $(HARDWARE_PATH)/packages/DashLedService/led.mk)
+$(call inherit-product, $(HARDWARE_PATH)/packages/DashWake/wake.mk)
 
 # Runtime configuration
 PRODUCT_PACKAGES += \

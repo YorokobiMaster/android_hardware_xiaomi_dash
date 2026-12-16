@@ -56,9 +56,9 @@ def extract_inputs(image_dir, unpacker, work):
         raise ValueError(f"platform ramdisk does not contain {fstab_path}")
 
     return {
-        "kernel-inputs/platform.dtb": dtb,
-        f"kernel-inputs/platform/{fstab_path}": fstab,
-        "avb/vbmeta_vendor.img": vbmeta,
+        "platform.dtb": dtb,
+        "fstab.mt6991": fstab,
+        "vbmeta_vendor.img": vbmeta,
     }
 
 
@@ -77,20 +77,20 @@ def extract_vendor_fstab(image_dir):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Extract dash OS4 boot inputs and the runtime fstab. "
+        description="Update the dash OS4 boot prebuilts and verify the shared fstab. "
                     "Run from an Android source root; requires lz4 and cpio, "
-                    "plus dump.erofs for the runtime fstab.",
+                    "plus dump.erofs to check vendor.img.",
     )
     parser.add_argument("image_dir", type=Path,
                         help="factory image directory containing vendor_boot.img, vbmeta_vendor.img, "
                              "and vendor.img (unless --boot-only is used)")
-    parser.add_argument("vendor_dir", type=Path, nargs="?", default=Path("vendor/xiaomi/dash"),
-                        help="destination (default: vendor/xiaomi/dash)")
+    parser.add_argument("output_dir", type=Path, nargs="?", default=Path(__file__).resolve().parent / "prebuilts",
+                        help="destination (default: prebuilts next to this script)")
     storage = parser.add_mutually_exclusive_group()
     storage.add_argument("--boot-only", action="store_true",
-                         help="extract only from vendor_boot.img and vbmeta_vendor.img")
+                         help="use the vendor_boot fstab without checking vendor.img")
     storage.add_argument("--with-storage", action="store_true",
-                         help="extract the runtime fstab from vendor.img (already the default)")
+                         help="verify the fstab against vendor.img (default)")
     args = parser.parse_args()
 
     unpacker = Path("system/tools/mkbootimg/unpack_bootimg.py")
@@ -99,12 +99,12 @@ def main():
     try:
         with TemporaryDirectory(prefix="dash-boot-") as work:
             inputs = extract_inputs(args.image_dir, unpacker, Path(work))
-            if not args.boot_only:
-                inputs["storage/fstab.mt6991"] = extract_vendor_fstab(args.image_dir)
+            if not args.boot_only and inputs["fstab.mt6991"] != extract_vendor_fstab(args.image_dir):
+                raise ValueError("vendor_boot.img and vendor.img have different fstab.mt6991 files")
 
         # Extract and validate everything before touching any existing input.
         for relative, data in inputs.items():
-            target = (args.vendor_dir / relative).resolve()
+            target = (args.output_dir / relative).resolve()
             target.parent.mkdir(parents=True, exist_ok=True)
             with TemporaryDirectory(dir=target.parent) as work:
                 staged = Path(work) / target.name

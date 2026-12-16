@@ -10,6 +10,6 @@ PRODUCT_PACKAGES += \
     init.dash-esim.rc
 
 PRODUCT_COPY_FILES += \
-    $(DASH_HARDWARE_PATH)/esim/config/features-disabled.xml:$(TARGET_COPY_OUT_PRODUCT)/etc/permissions/dash-esim.xml \
-    $(DASH_HARDWARE_PATH)/esim/config/features.xml:$(TARGET_COPY_OUT_PRODUCT)/etc/dash-esim/features.xml \
-    $(DASH_HARDWARE_PATH)/esim/config/privapp-permissions-dash-esim.xml:$(TARGET_COPY_OUT_SYSTEM_EXT)/etc/permissions/privapp-permissions-dash-esim.xml
+    $(HARDWARE_PATH)/esim/config/features-disabled.xml:$(TARGET_COPY_OUT_PRODUCT)/etc/permissions/dash-esim.xml \
+    $(HARDWARE_PATH)/esim/config/features.xml:$(TARGET_COPY_OUT_PRODUCT)/etc/dash-esim/features.xml \
+    $(HARDWARE_PATH)/esim/config/privapp-permissions-dash-esim.xml:$(TARGET_COPY_OUT_SYSTEM_EXT)/etc/permissions/privapp-permissions-dash-esim.xml

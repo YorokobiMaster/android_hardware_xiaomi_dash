@@ -23,4 +23,4 @@ PRODUCT_BOOT_JARS_EXTRA += \
     system_ext:mediatek-common \
     system_ext:mediatek-ims-base
 
-DEVICE_PACKAGE_OVERLAYS += $(DASH_HARDWARE_PATH)/ims/overlay
+DEVICE_PACKAGE_OVERLAYS += $(HARDWARE_PATH)/ims/overlay
