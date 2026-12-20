@@ -1,9 +1,6 @@
 # Copyright (C) 2026 YorokobiMaster
 # SPDX-License-Identifier: Apache-2.0
 
-# Bind-mount the POCO-only eSIM feature declaration during post-fs.
-allow init system_file:file mounton;
-
 type dash_esim_app, domain, coredomain;
 app_domain(dash_esim_app)
 allow dash_esim_app app_api_service:service_manager find;

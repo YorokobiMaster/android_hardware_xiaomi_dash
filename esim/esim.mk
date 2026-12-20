@@ -9,7 +9,7 @@ PRODUCT_PACKAGES += \
     dash-esim-modem \
     init.dash-esim.rc
 
+# Removable eUICCs do not require the POCO modem switch.
 PRODUCT_COPY_FILES += \
-    $(HARDWARE_PATH)/esim/config/features-disabled.xml:$(TARGET_COPY_OUT_PRODUCT)/etc/permissions/dash-esim.xml \
-    $(HARDWARE_PATH)/esim/config/features.xml:$(TARGET_COPY_OUT_PRODUCT)/etc/dash-esim/features.xml \
+    frameworks/native/data/etc/android.hardware.telephony.euicc.xml:$(TARGET_COPY_OUT_PRODUCT)/etc/permissions/android.hardware.telephony.euicc.xml \
     $(HARDWARE_PATH)/esim/config/privapp-permissions-dash-esim.xml:$(TARGET_COPY_OUT_SYSTEM_EXT)/etc/permissions/privapp-permissions-dash-esim.xml
