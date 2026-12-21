@@ -40,6 +40,7 @@ public final class DashBrightnessPolicy implements DeviceBrightnessPolicy {
     private static final int DISPLAY_STATE_NOTIFY = 13;
     private static final int DISPLAY_STATE_OFF = 0;
     private static final int DISPLAY_STATE_ON = 1;
+    private static final int DOLBY_VISION = 44;
     private static final int HIST_GRAY_STATE = 56;
     private static final int DOLBY_STATE_NOTIFY = 50000;
     private static final int DOLBY_STATE_ACTIVE = 2;
@@ -54,6 +55,8 @@ public final class DashBrightnessPolicy implements DeviceBrightnessPolicy {
     private boolean mInteractive;
     private boolean mAutomatic;
     private boolean mHdrLayerPresent;
+    // Null on frameworks that only consume the vendor callback.
+    private Boolean mDolbyVisionPlayback;
     private volatile boolean mStopped;
     private float mLux;
     private int mGeneration;
@@ -72,6 +75,8 @@ public final class DashBrightnessPolicy implements DeviceBrightnessPolicy {
     private boolean mRunning;
     private boolean mWorkerHistogramEligible;
     private boolean mWorkerAutomatic;
+    private Boolean mWorkerPlayback;
+    private boolean mDolbyVisionSent;
     private boolean mDolbyVisionActive;
     private int mWorkerGeneration;
     private IDisplayFeature mRemote;
@@ -131,12 +136,17 @@ public final class DashBrightnessPolicy implements DeviceBrightnessPolicy {
         mServiceLookup = serviceLookup;
     }
 
+    public void setDolbyVisionPlayback(boolean playing) {
+        mDolbyVisionPlayback = playing;
+    }
+
     @Override
     public void update(boolean interactive, boolean automatic, float ambientLux,
             boolean hdrLayerPresent) {
         if (mStopped) return;
         mAutomatic = automatic;
         mHdrLayerPresent = hdrLayerPresent;
+        final Boolean playback = interactive ? mDolbyVisionPlayback : Boolean.FALSE;
         mLux = automatic ? ambientLux : 6000;
         ensureThermalObserver();
         final boolean histogramEligible = ContentBrightness.isSamplingEligible(
@@ -148,6 +158,8 @@ public final class DashBrightnessPolicy implements DeviceBrightnessPolicy {
                     if (!mRunning || mWorkerGeneration != generation) return;
                     mWorkerHistogramEligible = histogramEligible;
                     mWorkerAutomatic = automatic;
+                    mWorkerPlayback = playback;
+                    syncDolbyVision();
                     updateHistogramEnabled();
                 });
             }
@@ -169,8 +181,10 @@ public final class DashBrightnessPolicy implements DeviceBrightnessPolicy {
             mWorkerHistogramEligible = histogramEligible;
             mWorkerAutomatic = automatic;
             mWorkerGeneration = generation;
+            mWorkerPlayback = playback;
             mWorker.removeCallbacks(mReconnect);
             if (!interactive) {
+                syncDolbyVision();
                 setHistogramEnabled(false);
                 notifyDisplayOff();
             }
@@ -180,7 +194,8 @@ public final class DashBrightnessPolicy implements DeviceBrightnessPolicy {
     }
 
     public boolean isDolbyVisionActive() {
-        return mInteractive && mHal.dolbyVisionActive();
+        return mInteractive && !Boolean.FALSE.equals(mDolbyVisionPlayback)
+                && mHal.dolbyVisionActive();
     }
 
     private boolean isHdrScene() {
@@ -306,7 +321,8 @@ public final class DashBrightnessPolicy implements DeviceBrightnessPolicy {
                 if (caseId == DOLBY_STATE_NOTIFY) {
                     mWorker.post(() -> {
                         if (!mRunning || mCallback != this || mBinder != binder) return;
-                        boolean active = value == DOLBY_STATE_ACTIVE;
+                        boolean active = value == DOLBY_STATE_ACTIVE
+                                && !Boolean.FALSE.equals(mWorkerPlayback);
                         if (mDolbyVisionActive == active) return;
                         mDolbyVisionActive = active;
                         updateHistogramEnabled();
@@ -342,6 +358,7 @@ public final class DashBrightnessPolicy implements DeviceBrightnessPolicy {
             remote.setFeature(0, DISPLAY_STATE_NOTIFY, DISPLAY_STATE_ON,
                     DISPLAY_FEATURE_COOKIE);
             mDisplayStateSynced = true;
+            syncDolbyVision();
             updateHistogramEnabled();
             publishHal();
         } catch (RemoteException | RuntimeException e) {
@@ -361,6 +378,26 @@ public final class DashBrightnessPolicy implements DeviceBrightnessPolicy {
     private void reconnect() {
         if (!mRunning || mRemote != null) return;
         connect();
+    }
+
+    private void syncDolbyVision() {
+        if (mRemote == null || mWorkerPlayback == null || mDolbyVisionSent == mWorkerPlayback) {
+            return;
+        }
+        try {
+            // Stock setDVStatus uses cookie 0. Only 50000/2 confirms HDR mode.
+            mRemote.setFeature(0, DOLBY_VISION, mWorkerPlayback ? 1 : 0, 0);
+            mDolbyVisionSent = mWorkerPlayback;
+            if (!mDolbyVisionSent && mDolbyVisionActive) {
+                mDolbyVisionActive = false;
+                publishHal();
+            }
+        } catch (RemoteException | RuntimeException e) {
+            Slog.w(TAG, "DisplayFeature Dolby Vision update failed", e);
+            disconnect();
+            publishHal();
+            scheduleReconnect();
+        }
     }
 
     private void updateHistogramEnabled() {
@@ -418,8 +455,17 @@ public final class DashBrightnessPolicy implements DeviceBrightnessPolicy {
         mHistogramEnabled = false;
         mDisplayStateSynced = false;
         mDolbyVisionActive = false;
+        boolean dolbyVisionSent = mDolbyVisionSent;
+        mDolbyVisionSent = false;
         if (binder == null) return;
         if (binder.isBinderAlive()) {
+            if (dolbyVisionSent) {
+                try {
+                    remote.setFeature(0, DOLBY_VISION, 0, 0);
+                } catch (RemoteException | RuntimeException e) {
+                    Slog.w(TAG, "DisplayFeature Dolby Vision cleanup failed", e);
+                }
+            }
             if (histogramEnabled) {
                 try {
                     remote.setFeature(0, HIST_GRAY_STATE, 0, DISPLAY_FEATURE_COOKIE);
@@ -509,6 +555,7 @@ public final class DashBrightnessPolicy implements DeviceBrightnessPolicy {
         long now = SystemClock.uptimeMillis();
         writer.println("DashBrightnessPolicy: interactive=" + mInteractive + " auto=" + mAutomatic
                 + " lux=" + mLux + " hdrLayerPresent=" + mHdrLayerPresent
+                + " dolbyVisionPlayback=" + mDolbyVisionPlayback
                 + " dolbyVisionActive=" + isDolbyVisionActive()
                 + " limits=" + getLimits());
         writer.println("  thermal: temperature=" + thermal.temperature() + " safety="
