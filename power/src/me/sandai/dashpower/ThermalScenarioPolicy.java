@@ -3,16 +3,24 @@
  */
 package me.sandai.dashpower;
 
-/** Fixed dash 305 scenario tree and SwitchProcessor mapping. */
+import me.sandai.power.ProfilePolicy;
+import me.sandai.power.ScenarioTable;
+import me.sandai.power.ThermalRequest;
+
+/** Device listeners, scenario rows and SwitchProcessor mapping. */
 final class ThermalScenarioPolicy {
-    static final int ANY = 0;
+    static final ThermalRequest NORMAL = new ThermalRequest(0, 0);
     static final int ON = 98;
     static final int OFF = 99;
 
-    private static final int ELEMENTS = 13;
+    // Declaration order is the column order of odm/etc/setting.xml.
+    private enum Input {
+        FOREGROUND, HIGH_FPS_ACTIVITY, INTERACTIVE, CALL, CAMERA, PERFORMANCE, IEC,
+        SPECIAL_SCENARIO, PLAYBACK_FPS, LOW_TEMP_CHARGE, SPECIAL_FOREGROUND,
+        REVERSE_CHARGE, SPTM
+    }
 
-    // Each row is scenario id followed by the 13 values from odm/etc/setting.xml.
-    private static final int[][] RULES = {
+    private static final ScenarioTable<Input> RULES = new ScenarioTable<>(Input.class, new int[][] {
         {0,   0, 0,  0,  0,  0,  0,  0, 0, 0, 0, 0,  0,  0},
         {1,   1, 0, 98, 99,  0,  0, 99, 0, 0, 0, 0,  0, 99},
         {5,   0, 0,  0, 98,  0,  0, 99, 0, 0, 0, 0,  0, 99},
@@ -79,37 +87,43 @@ final class ThermalScenarioPolicy {
         {702,12, 0, 98, 98,  0,  0, 99, 0, 0, 0, 0,  0, 99},
         {702, 6, 0, 98, 98,  0,  0, 99, 0, 0, 0, 0,  0, 99},
         {702,18, 0, 98, 98,  0,  0, 99, 0, 0, 0, 0,  0, 99},
-    };
+    });
 
-    static final class Result {
-        final int scenario;
-        final int profile;
-
-        Result(int scenario, int profile) {
-            this.scenario = scenario;
-            this.profile = profile;
-        }
+    static ThermalRequest resolve(ProfilePolicy policy, String group, String pkg,
+            boolean interactive, boolean offHook, int camera, boolean performance,
+            boolean lowTempCharge, boolean reverseCharge) {
+        return policy.resolve(NORMAL, () -> {
+            if (policy.source == ProfilePolicy.Source.GLOBAL) {
+                // Global events remain active without an eligible foreground.
+                return select("unclassified", "", interactive, offHook, OFF,
+                        false, lowTempCharge, reverseCharge);
+            }
+            return select(group, pkg, interactive, offHook, camera,
+                    performance && !"unclassified".equals(group), lowTempCharge, reverseCharge);
+        });
     }
 
-    static Result select(String group, String pkg, boolean interactive, boolean offHook,
+    static int defaultProfile(String group, String pkg, boolean performance) {
+        return select(group, pkg, true, false, OFF,
+                performance && !"unclassified".equals(group), false, false).profile;
+    }
+
+    static ThermalRequest select(String group, String pkg, boolean interactive, boolean offHook,
             int camera, boolean performance, boolean lowTempCharge, boolean reverseCharge) {
-        int[] state = {
-            foregroundElement(group),
-            0, // HighFpsTopActivity: no Lineage source yet.
-            interactive ? ON : OFF,
-            offHook ? ON : OFF,
-            camera,
-            performance ? ON : OFF,
-            OFF, // IEC: no Lineage source yet.
-            0, // SpecialCScenario: no Lineage source yet.
-            0, // Playback FPS: no Lineage source yet.
-            lowTempCharge ? 1 : 0,
-            "com.ss.android.ugc.aweme".equals(pkg) ? 6 : 97,
-            reverseCharge ? ON : OFF,
-            OFF, // SPTM_2: no Lineage source yet.
-        };
-        int scenario = match(state);
-        return new Result(scenario, mapToProfile(scenario, "videochat".equals(group)));
+        // High FPS activity, special scenario and playback FPS have no input source.
+        int scenario = RULES.state()
+                .set(Input.FOREGROUND, foregroundElement(group))
+                .set(Input.INTERACTIVE, interactive ? ON : OFF)
+                .set(Input.CALL, offHook ? ON : OFF)
+                .set(Input.CAMERA, camera)
+                .set(Input.PERFORMANCE, performance ? ON : OFF)
+                .set(Input.IEC, OFF)
+                .set(Input.LOW_TEMP_CHARGE, lowTempCharge ? 1 : 0)
+                .set(Input.SPECIAL_FOREGROUND, "com.ss.android.ugc.aweme".equals(pkg) ? 6 : 97)
+                .set(Input.REVERSE_CHARGE, reverseCharge ? ON : OFF)
+                .set(Input.SPTM, OFF)
+                .match();
+        return new ThermalRequest(scenario, mapToProfile(scenario, "videochat".equals(group)));
     }
 
     static int cameraRecordElement(boolean recording, int quality, int fps) {
@@ -118,22 +132,6 @@ final class ThermalScenarioPolicy {
         if (quality == 8 && fps == 60) return 1;
         if (quality == 8 || quality == 3001) return 2;
         return OFF;
-    }
-
-    private static int match(int[] state) {
-        int result = 0;
-        for (int[] rule : RULES) {
-            boolean matches = true;
-            for (int i = 0; i < ELEMENTS; i++) {
-                int expected = rule[i + 1];
-                if (expected != ANY && expected != state[i]) {
-                    matches = false;
-                    break;
-                }
-            }
-            if (matches) result = Math.max(result, rule[0]);
-        }
-        return result;
     }
 
     private static int foregroundElement(String group) {

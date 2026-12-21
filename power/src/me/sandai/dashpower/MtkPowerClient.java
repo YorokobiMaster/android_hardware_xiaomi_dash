@@ -11,6 +11,8 @@ import android.os.ServiceManager;
 import android.os.SystemClock;
 import android.util.Slog;
 
+import me.sandai.power.PowerHandleRegistry;
+
 import vendor.mediatek.hardware.mtkpower.IMtkPowerService;
 
 /** All calls run on the adapter worker. Old handles never cross a HAL restart. */

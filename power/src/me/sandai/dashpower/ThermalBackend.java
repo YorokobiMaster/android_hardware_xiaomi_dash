@@ -40,6 +40,9 @@ import android.view.Display;
 import com.android.server.LocalServices;
 import com.android.server.wm.ActivityTaskManagerInternal;
 
+import me.sandai.power.ProfilePolicy;
+import me.sandai.power.ThermalRequest;
+
 import org.json.JSONObject;
 
 import java.io.File;
@@ -291,7 +294,7 @@ final class ThermalBackend extends IDashThermalService.Stub {
                 synchronized (this) {
                     // Request normal before tracking tasks, if the daemon is running.
                     ready = true;
-                    requestProfile(0, true);
+                    requestProfile(ThermalScenarioPolicy.NORMAL, true);
                 }
                 changed();
             } catch (Exception e) {
@@ -375,47 +378,32 @@ final class ThermalBackend extends IDashThermalService.Stub {
             }
             synchronized (this) {
                 if (!current.getAsBoolean()) return;
-                int target = 0;
-                int selectedScenario = 0;
                 boolean userEnabled = config(user).enabled;
                 Config appConfig = userEnabled && appUser >= 0 ? config(appUser) : null;
-                if (!userEnabled) {
-                    why = "disabled";
-                } else if (appConfig != null) {
-                    if (!appConfig.enabled) {
-                        why = "profile-disabled";
-                    } else {
-                        Integer override = appConfig.overrides.get(pkg);
-                        if (override != null) {
-                            target = override;
-                            selectedScenario = -1;
-                            why = "override";
-                        } else {
-                            String group = groups.getOrDefault(pkg, "unclassified");
-                            boolean performance = !"unclassified".equals(group)
-                                    && config(modeUser(appUser)).performanceMode;
-                            int camera = cameraUser == appUser
-                                    ? cameraElement : ThermalScenarioPolicy.OFF;
-                            ThermalScenarioPolicy.Result selected = ThermalScenarioPolicy.select(
-                                    group, pkg, interactive, sampledOffHook, camera,
-                                    performance, sampledLowTemp, sampledReverse);
-                            selectedScenario = selected.scenario;
-                            target = selected.profile;
-                        }
-                    }
-                } else {
-                    // Preserve normal when idle while allowing global stock event scenarios.
-                    ThermalScenarioPolicy.Result selected = ThermalScenarioPolicy.select(
-                            "unclassified", "", interactive, sampledOffHook,
-                            ThermalScenarioPolicy.OFF,
-                            false, sampledLowTemp, sampledReverse);
-                    selectedScenario = selected.scenario;
-                    target = selected.profile;
+                boolean appEnabled = appConfig != null && appConfig.enabled;
+                int override = appEnabled
+                        ? appConfig.overrides.getOrDefault(pkg, ThermalProfiles.AUTO)
+                        : ThermalProfiles.AUTO;
+                ProfilePolicy policy = ProfilePolicy.choose(userEnabled, appUser >= 0,
+                        appEnabled, override);
+                String group = groups.getOrDefault(pkg, "unclassified");
+                // Only a classified automatic app needs a parent-mode lookup.
+                boolean performance = policy.source == ProfilePolicy.Source.AUTOMATIC
+                        && !"unclassified".equals(group) && config(modeUser(appUser)).performanceMode;
+                int camera = cameraUser == appUser ? cameraElement : ThermalScenarioPolicy.OFF;
+                ThermalRequest target = ThermalScenarioPolicy.resolve(policy, group, pkg,
+                        interactive, sampledOffHook, camera, performance, sampledLowTemp,
+                        sampledReverse);
+                switch (policy.source) {
+                    case DISABLED: why = "disabled"; break;
+                    case PROFILE_DISABLED: why = "profile-disabled"; break;
+                    case FIXED: why = "override"; break;
+                    default: break; // Keep the host's focus or idle reason.
                 }
                 foregroundPackage = pkg;
                 foregroundUser = appUser;
                 reason = why;
-                scenario = selectedScenario;
+                scenario = target.scenario;
                 offHook = sampledOffHook;
                 lowTempCharge = sampledLowTemp;
                 reverseCharge = sampledReverse;
@@ -426,14 +414,14 @@ final class ThermalBackend extends IDashThermalService.Stub {
                 boolean force = forceNextRequest;
                 forceNextRequest = false;
                 if (!requestProfile(target, force)) return;
-                if (appConfig != null && appConfig.enabled
-                        && requests.requested() == target && requests.running()) {
-                    gamingProfile = GamingPowerPolicy.level(target);
+                if (policy.allowsResources(target, requests.running(), requests.requested())) {
+                    // GPU follows the live request; frame hints use balanced classification.
+                    gamingProfile = GamingPowerPolicy.level(target.profile);
                     if (metadata != null) {
                         appHint = AppModePolicy.select(
                                 metadata.category == ApplicationInfo.CATEGORY_GAME,
-                                defaultProfile(pkg, false),
-                                appConfig.overrides.getOrDefault(pkg, ThermalProfiles.AUTO));
+                                ThermalScenarioPolicy.defaultProfile(group, pkg, false),
+                                policy.override);
                         if (appHint != 0) appPid = appList.resumedPid(focused, metadata.uid);
                     }
                 }
@@ -504,7 +492,7 @@ final class ThermalBackend extends IDashThermalService.Stub {
     }
 
     // Only a failed sconfig write consumes this one-shot retry. Normal fallback does not rearm it.
-    private boolean requestProfile(int target, boolean force) {
+    private boolean requestProfile(ThermalRequest target, boolean force) {
         try {
             writeProfile(target, force);
         } catch (IOException e) {
@@ -515,7 +503,7 @@ final class ThermalBackend extends IDashThermalService.Stub {
             }
             return false;
         }
-        if (requests.running() && requests.requested() == target) resetWriteRetry();
+        if (requests.running() && requests.requested() == target.profile) resetWriteRetry();
         return true;
     }
 
@@ -538,7 +526,7 @@ final class ThermalBackend extends IDashThermalService.Stub {
         reason = "error";
         Slog.e(TAG, "Thermal request failed; requesting normal", e);
         try {
-            writeProfile(0, true);
+            writeProfile(ThermalScenarioPolicy.NORMAL, true);
         } catch (Exception recovery) {
             error += "; normal request failed: " + recovery;
         }
@@ -667,13 +655,14 @@ final class ThermalBackend extends IDashThermalService.Stub {
         }
     }
 
-    private void writeProfile(int target, boolean force) throws IOException {
+    private void writeProfile(ThermalRequest request, boolean force) throws IOException {
+        int target = request.profile;
         sampleLifecycle();
         if (!requests.shouldSubmit(target, force)) return;
         long epoch = requests.epoch();
         long afterSample;
         try (FileOutputStream out = new FileOutputStream(NODE)) {
-            out.write((target + "\n").getBytes(StandardCharsets.US_ASCII));
+            out.write(request.encode());
         } catch (IOException e) {
             requests.failed(epoch);
             throw e;
@@ -688,8 +677,7 @@ final class ThermalBackend extends IDashThermalService.Stub {
 
     private int defaultProfile(String pkg, boolean performance) {
         String group = groups.getOrDefault(pkg, "unclassified");
-        return ThermalScenarioPolicy.select(group, pkg, true, false, ThermalScenarioPolicy.OFF,
-                performance && !"unclassified".equals(group), false, false).profile;
+        return ThermalScenarioPolicy.defaultProfile(group, pkg, performance);
     }
 
     private Config config(int user) throws Exception {
@@ -958,8 +946,7 @@ final class ThermalBackend extends IDashThermalService.Stub {
         try {
             installed(user, pkg);
             Config updated = config(user).copy();
-            if (id == ThermalProfiles.AUTO) updated.overrides.remove(pkg);
-            else updated.overrides.put(pkg, id);
+            ProfilePolicy.setOverride(updated.overrides, pkg, id);
             save(user, updated);
             changed();
         } catch (Exception e) {

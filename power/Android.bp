@@ -9,6 +9,7 @@ java_library {
     ],
     aidl: { local_include_dirs: ["aidl"] },
     libs: ["services.core"],
+    static_libs: ["power-policy"],
     platform_apis: true,
     system_ext_specific: true,
     installable: true,

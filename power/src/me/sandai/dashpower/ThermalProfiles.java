@@ -3,11 +3,13 @@
  */
 package me.sandai.dashpower;
 
+import me.sandai.power.ProfilePolicy;
+
 import java.util.StringJoiner;
 
 /** Manual thermal profile ids accepted by the backend. */
 final class ThermalProfiles {
-    static final int AUTO = -1;
+    static final int AUTO = ProfilePolicy.AUTO;
 
     private enum WritableProfile {
         AUTOMATIC(AUTO, "auto (clears override)"),
