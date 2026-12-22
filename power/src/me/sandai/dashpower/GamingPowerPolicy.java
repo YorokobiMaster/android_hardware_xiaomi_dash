@@ -3,8 +3,10 @@
  */
 package me.sandai.dashpower;
 
+import android.os.SystemClock;
+
+import java.io.IOException;
 import java.util.function.BooleanSupplier;
-import java.util.function.LongSupplier;
 
 /** Worker-owned GPU and bandwidth leases for gaming and evaluation profiles. */
 final class GamingPowerPolicy {
@@ -13,28 +15,14 @@ final class GamingPowerPolicy {
     // MT6991 required-opps has nine entries, highest first. Leave two higher levels
     // available to DVFSRC instead of holding a maximum-bandwidth (OPP 0) request.
     static final int EXTREME_DRAM_OPP = 2;
-    static final int LEASE_MS = 4000;
-    static final int RENEW_MS = 2000;
+    private static final int LEASE_MS = 15_000;
+    private static final int RENEW_MS = 10_000;
+    private static final int RETRY_MS = 1000;
 
-    interface Transport {
-        int acquire(int durationMs, int[] resources) throws Exception;
-        boolean release(int token) throws Exception;
-    }
-
-    interface State {
-        String load() throws Exception;
-        String capture() throws Exception;
-        void save(String value) throws Exception;
-        void restore(String value) throws Exception;
-        void clear() throws Exception;
-    }
-
-    private final Transport transport;
-    private final State state;
-    private final LongSupplier clock;
+    private final MtkPowerClient power;
+    private final GptStateIo state;
     private boolean loaded;
     private String saved;
-    private boolean discardUnsentRecord;
     private int token;
     private int appliedProfile;
     private long expires;
@@ -42,10 +30,9 @@ final class GamingPowerPolicy {
     private long settleUntil;
     private String error = "";
 
-    GamingPowerPolicy(Transport transport, State state, LongSupplier clock) {
-        this.transport = transport;
+    GamingPowerPolicy(MtkPowerClient power, GptStateIo state) {
+        this.power = power;
         this.state = state;
-        this.clock = clock;
     }
 
     static int level(int profile) {
@@ -62,124 +49,96 @@ final class GamingPowerPolicy {
     }
 
     /** Returns the next delay, or zero when no further worker callback is needed. */
-    long update(int profile) {
-        return update(profile, () -> true);
-    }
-
     long update(int profile, BooleanSupplier current) {
-        profile = level(profile);
-        boolean allowed = profile != 0;
-        long now = clock.getAsLong();
+        long now = SystemClock.uptimeMillis();
         try {
-            if (discardUnsentRecord) {
-                state.clear();
-                discardUnsentRecord = false;
-            }
             if (!loaded) {
                 saved = state.load();
                 loaded = true;
-                // A previous system_server may still own a finite vendor lease.
+                // Only a same-boot system_server restart can leave a live orphan.
                 if (saved != null) settleUntil = now + LEASE_MS;
             }
             if (now < settleUntil) return settleUntil - now;
-            if (saved != null && (!allowed || token == 0 || now >= expires)) {
-                if (token != 0 && now < expires && !transport.release(token)) {
-                    token = 0;
-                    settleUntil = expires;
-                    return Math.max(1, settleUntil - clock.getAsLong());
-                }
+            if (now >= expires) token = 0;
+            if (token != 0 && appliedProfile == profile && now < renewAt) return renewAt - now;
+
+            // The vendor unset resets GPT even with another lock active. Change profiles
+            // release-first, but renew an unchanged profile in place with the original handle.
+            boolean changing = token != 0 && appliedProfile != profile;
+            if (changing) {
+                int previous = token;
                 token = 0;
-                state.restore(saved);
-                state.clear();
-                saved = null;
+                settleUntil = expires;
+                if (!power.releaseResources(previous)) return remaining();
+                settleUntil = 0;
             }
-            if (!allowed) {
+            if (token == 0 && saved != null && (!changing || profile == 0)) {
+                state.restore(saved);
+                clearBaseline();
+            }
+            if (profile == 0) {
                 error = "";
                 return 0;
             }
-            if (token != 0 && now < renewAt && appliedProfile == profile) return renewAt - now;
-            // Retained HAL callbacks reset nodes on release, including with overlapping locks.
-            if (token != 0 && !transport.release(token)) {
-                token = 0;
-                settleUntil = expires;
-                return Math.max(1, settleUntil - clock.getAsLong());
-            }
-            token = 0;
             if (!current.getAsBoolean()) return 0;
             boolean preparing = saved == null;
             if (preparing) {
-                String captured;
-                try {
-                    captured = state.capture();
-                } catch (Exception e) {
-                    // No resource request has been sent; GPU startup placeholders may clear soon.
-                    error = e.toString();
-                    return 100;
-                }
-                try {
-                    state.save(captured); // Durable before any request can change the node.
-                } catch (ThermalConfigStore.PublishedWriteException e) {
-                    error = e.toString();
-                    // The record is visible, but this request cannot have reached the HAL.
-                    discardPreparedRecord();
-                    return LEASE_MS;
-                } catch (Exception e) {
-                    error = e.toString();
-                    return LEASE_MS;
-                }
-                saved = captured;
+                String baseline = state.capture();
+                state.save(baseline);
+                saved = baseline;
             }
             if (!current.getAsBoolean()) {
-                if (preparing) discardPreparedRecord();
+                if (preparing) clearBaseline();
                 return 0;
             }
-            int acquired;
+
+            int previous = token;
+            token = 0;
             try {
-                acquired = transport.acquire(LEASE_MS, resources(profile));
+                token = power.acquireResources(previous, LEASE_MS, resources(profile));
+                if (token <= 0) error = "Profile resources rejected";
             } catch (MtkPowerClient.RequestNotSentException e) {
                 error = e.toString();
-                if (preparing) discardPreparedRecord();
-                return LEASE_MS;
+            } catch (Exception e) {
+                // A lost reply may still have extended the lease.
+                settleUntil = SystemClock.uptimeMillis() + LEASE_MS;
+                throw e;
             }
-            if (acquired <= 0) throw new IllegalStateException("Profile resources rejected");
-            token = acquired;
+            if (token <= 0) {
+                token = 0;
+                if (preparing) clearBaseline();
+                if (previous != 0) settleUntil = expires;
+                return Math.max(RETRY_MS, remaining());
+            }
             appliedProfile = profile;
-            // This is an upper bound on vendor expiry, including IPC/persistence latency.
-            long acquiredAt = clock.getAsLong();
+            long acquiredAt = SystemClock.uptimeMillis();
             expires = acquiredAt + LEASE_MS;
             renewAt = acquiredAt + RENEW_MS;
             error = "";
             return RENEW_MS;
         } catch (Exception e) {
             error = e.toString();
-            token = 0;
-            // A failed IPC may have applied a request. Let its finite timeout finish before
-            // restoring, so its later unset cannot overwrite the restored thresholds.
-            settleUntil = clock.getAsLong() + LEASE_MS;
-            return !loaded || discardUnsentRecord || saved != null || allowed ? LEASE_MS : 0;
+            return Math.max(RETRY_MS, remaining());
         }
     }
 
-    private void discardPreparedRecord() throws Exception {
-        saved = null;
-        settleUntil = 0;
-        discardUnsentRecord = true;
+    private long remaining() {
+        return Math.max(1, settleUntil - SystemClock.uptimeMillis());
+    }
+
+    private void clearBaseline() throws IOException {
         state.clear();
-        discardUnsentRecord = false;
+        saved = null;
     }
 
     void disconnected() {
         token = 0;
-        if (saved != null) settleUntil = clock.getAsLong() + LEASE_MS;
+        expires = 0;
+        settleUntil = 0;
         error = "MTK power disconnected";
     }
 
-    long activeUntil() { return token == 0 ? 0 : expires; }
-    int activeProfile() { return appliedProfile; }
-
-    boolean requested() { return token != 0 && clock.getAsLong() < expires; }
-    int profile() { return requested() ? appliedProfile : 0; }
-    int dramFloorOpp() { return ThermalProfiles.dramFloorOpp(profile()); }
+    int profile() { return token != 0 && SystemClock.uptimeMillis() < expires ? appliedProfile : 0; }
     boolean restorePending() { return saved != null && token == 0; }
     String error() { return error; }
 }

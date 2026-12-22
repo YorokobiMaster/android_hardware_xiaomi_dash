@@ -4,7 +4,9 @@
 package me.sandai.dashpower;
 
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.Map;
+import java.util.Set;
 
 /** Resumed activities, including multiple windows/users. Owned by the thermal worker. */
 final class AppStatePolicy {
@@ -33,20 +35,31 @@ final class AppStatePolicy {
     }
 
     private final Map<Long, Activity> resumed = new LinkedHashMap<>();
-    private Transport transport;
+    private final Set<Activity> reported = new LinkedHashSet<>();
 
-    void update(Activity activity, boolean isResumed) throws Exception {
-        Activity previous = isResumed ? resumed.putIfAbsent(activity.key(), activity)
-                : resumed.remove(activity.key());
-        if (isResumed ? previous != null : previous == null) return;
-        send(isResumed ? activity : previous, isResumed);
+    void update(Activity activity, boolean isResumed) {
+        if (isResumed) resumed.putIfAbsent(activity.key(), activity);
+        else resumed.remove(activity.key());
     }
 
-    /** A restarted HAL gets only activities still resumed, never earlier launches or pauses. */
-    void connected(Transport value) throws Exception {
-        transport = value;
-        if (value != null) {
-            for (Activity activity : resumed.values()) send(activity, true);
+    void disconnected() {
+        reported.clear();
+    }
+
+    // With the same HAL, resend only changes that failed to queue, including a pause.
+    void sync(Transport transport) throws Exception {
+        for (var it = reported.iterator(); it.hasNext();) {
+            Activity activity = it.next();
+            if (resumed.get(activity.key()) != activity) {
+                transport.notify(activity, false);
+                it.remove();
+            }
+        }
+        for (Activity activity : resumed.values()) {
+            if (!reported.contains(activity)) {
+                transport.notify(activity, true);
+                reported.add(activity);
+            }
         }
     }
 
@@ -64,16 +77,5 @@ final class AppStatePolicy {
 
     int resumedCount() {
         return resumed.size();
-    }
-
-    private void send(Activity activity, boolean isResumed) throws Exception {
-        if (transport == null) return;
-        try {
-            transport.notify(activity, isResumed);
-        } catch (Exception e) {
-            // Keep current lifecycle state for a new HAL, not the failed connection's history.
-            transport = null;
-            throw e;
-        }
     }
 }

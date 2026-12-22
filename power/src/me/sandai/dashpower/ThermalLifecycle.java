@@ -3,6 +3,11 @@
  */
 package me.sandai.dashpower;
 
+import android.os.Handler;
+import android.os.Process;
+
+import java.util.function.Consumer;
+
 /** Coherent init property revision, not daemon watch-ready or table-loaded acknowledgement. */
 final class ThermalLifecycle {
     private static boolean loaded;
@@ -23,18 +28,25 @@ final class ThermalLifecycle {
         }
     }
 
-    /**
-     * Wait without polling until the sample may have changed. Re-sample after returning:
-     * absent properties wait on global changes, which may concern unrelated properties.
-     * The native wait does not hold the class monitor and is not Java-interruptible.
-     */
-    static void awaitChange(long expectedSample) throws Exception {
-        try {
-            ensureLoaded();
-            nativeAwaitChange(expectedSample);
-        } catch (LinkageError | SecurityException e) {
-            throw new Exception("Cannot wait for init.svc.mi_thermald lifecycle", e);
-        }
+    // The init debug PID is not present on all builds. Watch the property serial
+    // so that a running -> restarting -> running transition cannot be coalesced away.
+    static void watch(Handler worker, Runnable changed, Consumer<Exception> failure) {
+        Thread observer = new Thread(() -> {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND);
+            try {
+                long previous = -1;
+                while (true) {
+                    long sample = sample();
+                    if (sample != previous && !worker.hasCallbacks(changed)) worker.post(changed);
+                    previous = sample;
+                    nativeAwaitChange(sample);
+                }
+            } catch (Exception | LinkageError e) {
+                worker.post(() -> failure.accept(new IllegalStateException(e)));
+            }
+        }, "DashThermalLifecycle");
+        observer.setDaemon(true);
+        observer.start();
     }
 
     private static synchronized void ensureLoaded() {
@@ -50,11 +62,6 @@ final class ThermalLifecycle {
 
     static boolean isRunning(long sample) {
         return isPresent(sample) && (sample & 2) != 0;
-    }
-
-    /** Returns -1 if unavailable/absent. */
-    static long revision(long sample) {
-        return isPresent(sample) ? sample >>> 2 : -1;
     }
 
     private static native long nativeSample();

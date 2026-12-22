@@ -3,24 +3,20 @@
  */
 package me.sandai.dashpower;
 
+import android.os.SystemClock;
+import android.os.SystemProperties;
+
 import java.util.function.BooleanSupplier;
-import java.util.function.LongSupplier;
 
 /** Worker-owned game/camera frame policies with bounded, PID-directed requests. */
 final class AppModePolicy {
     static final int GAME_HINT = 47;
     static final int CAMERA_HINT = 51;
     static final int LEASE_MS = 30_000;
-    static final int RENEW_MS = 15_000;
+    static final int RENEW_MS = 25_000;
     private static final int SERVICE_RETRY_MS = 1000;
 
-    interface Transport {
-        int acquire(int hint, int pid, int durationMs) throws Exception;
-        boolean release(int token) throws Exception;
-    }
-
-    private final Transport transport;
-    private final LongSupplier clock;
+    private final MtkPowerClient power;
     private int token;
     private int pid;
     private int hint;
@@ -30,11 +26,12 @@ final class AppModePolicy {
     private long serviceRetryAt;
     private String error = "";
 
-    AppModePolicy(Transport transport, LongSupplier clock) {
-        this.transport = transport;
-        this.clock = clock;
-        // A previous system_server may still own a finite request whose reply was lost.
-        settleUntil = clock.getAsLong() + LEASE_MS;
+    AppModePolicy(MtkPowerClient power) {
+        this.power = power;
+        if (SystemProperties.getInt("sys.system_server.start_count", 1) > 1) {
+            // The previous system_server may have left a finite request in this HAL.
+            settleUntil = SystemClock.uptimeMillis() + LEASE_MS;
+        }
     }
 
     static int select(boolean categoryGame, int defaultProfile, int overrideProfile) {
@@ -56,17 +53,12 @@ final class AppModePolicy {
         throw new IllegalArgumentException("Unsupported app mode " + hint);
     }
 
-    /** Returns when the worker must re-query current foreground state. */
-    long update(int targetHint, int targetPid) {
-        return update(targetHint, targetPid, () -> true);
-    }
-
     long update(int targetHint, int targetPid, BooleanSupplier current) {
         if (targetHint == 0 || targetPid <= 0) {
             targetHint = 0;
             targetPid = 0;
         }
-        long now = clock.getAsLong();
+        long now = SystemClock.uptimeMillis();
         if (now < settleUntil) return settleUntil - now;
         try {
             if (token != 0 && now >= expires) {
@@ -77,11 +69,11 @@ final class AppModePolicy {
                 return renewAt - now;
             }
             if (token != 0) {
-                if (!transport.release(token)) {
+                if (!power.releaseResources(token)) {
                     token = 0;
                     pid = 0;
                     settleUntil = expires;
-                    return Math.max(1, settleUntil - clock.getAsLong());
+                    return Math.max(1, settleUntil - SystemClock.uptimeMillis());
                 }
                 token = 0;
                 pid = 0;
@@ -94,18 +86,22 @@ final class AppModePolicy {
             if (now < serviceRetryAt) return serviceRetryAt - now;
             int acquired;
             try {
-                acquired = transport.acquire(targetHint, targetPid, LEASE_MS);
+                acquired = power.acquireAppMode(targetHint, targetPid, LEASE_MS);
             } catch (MtkPowerClient.RequestNotSentException e) {
                 error = e.toString();
-                serviceRetryAt = clock.getAsLong() + SERVICE_RETRY_MS;
+                serviceRetryAt = SystemClock.uptimeMillis() + SERVICE_RETRY_MS;
                 return SERVICE_RETRY_MS;
             }
-            if (acquired <= 0) throw new IllegalStateException("App mode rejected");
+            if (acquired <= 0) {
+                error = "App mode rejected";
+                serviceRetryAt = SystemClock.uptimeMillis() + SERVICE_RETRY_MS;
+                return SERVICE_RETRY_MS;
+            }
             token = acquired;
             pid = targetPid;
             hint = targetHint;
             // Upper bound includes time spent waiting for the acquire reply.
-            long acquiredAt = clock.getAsLong();
+            long acquiredAt = SystemClock.uptimeMillis();
             expires = acquiredAt + LEASE_MS;
             renewAt = acquiredAt + RENEW_MS;
             error = "";
@@ -115,7 +111,7 @@ final class AppModePolicy {
             token = 0;
             pid = 0;
             // A lost reply may still have applied the request. Do not overlap a new PID.
-            settleUntil = clock.getAsLong() + LEASE_MS;
+            settleUntil = SystemClock.uptimeMillis() + LEASE_MS;
             return LEASE_MS;
         }
     }
@@ -123,17 +119,13 @@ final class AppModePolicy {
     void disconnected() {
         token = 0;
         pid = 0;
-        settleUntil = clock.getAsLong() + LEASE_MS;
+        settleUntil = 0;
+        serviceRetryAt = 0;
         error = "MTK power disconnected";
     }
 
-    long activeUntil() { return token == 0 ? 0 : expires; }
-    int activePid() { return pid; }
+    int requestedPid() { return token != 0 && SystemClock.uptimeMillis() < expires ? pid : 0; }
     int activeHint() { return hint; }
-    long settlingUntil() { return settleUntil; }
-
-    int requestedPid() { return token != 0 && clock.getAsLong() < expires ? pid : 0; }
-    int requestedHint() { return requestedPid() != 0 ? hint : 0; }
-    boolean settling() { return clock.getAsLong() < settleUntil; }
+    boolean settling() { return SystemClock.uptimeMillis() < settleUntil; }
     String error() { return error; }
 }

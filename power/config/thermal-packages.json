@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "source": "OS3.0.305.0.WPLCNXM PowerKeeper 4.2.00 assets/overlay/dash/local.config thermal_group",
+  "source": "HyperOS 4 dash PowerKeeper local.config and thermal listeners",
   "packages": {
     "air.tv.douyu.android": "video",
     "android.test.app": "evaluation",
@@ -307,5 +307,46 @@
     "video.likeit.lite": "video",
     "ws.j7uxli.a6urcd": "evaluation",
     "ws.k6t2we.b4zyjdjv": "evaluation"
+  },
+  "videoChatEnabled": true,
+  "videoChatPackages": [
+    "com.tencent.mm",
+    "com.tencent.mobileqq",
+    "com.facebook.katana",
+    "com.whatsapp",
+    "org.telegram.messenger",
+    "com.google.android.apps.tachyon",
+    "us.zoom.videomeetings",
+    "com.viber.voip",
+    "jp.naver.line.android",
+    "com.facebook.orca",
+    "com.google.android.apps.messaging",
+    "com.alibaba.android.rimet",
+    "com.tencent.wemeet.app",
+    "com.ss.android.lark",
+    "com.tencent.tim",
+    "com.tencent.wework",
+    "com.whatsapp.w4b",
+    "com.imo.android.imoim",
+    "com.skype.raider",
+    "im.thebot.messenger"
+  ],
+  "activities": {
+    "com.tencent.mm.plugin.scanner.ui.BaseScanUI": 1,
+    "com.sina.weibo.qrcode.CaptureActivity": 1,
+    "com.alipay.mobile.scan.as.main.MainCaptureActivity": 1,
+    "com.etao.feimagesearch.capture.CaptureActivity": 1,
+    "com.tencent.mobileqq.olympic.activity.ScanTorchActivity": 1,
+    "com.taobao.ma.ui.ScanActivity2": 1,
+    "com.jd.lib.scan.lib.zxing.client.android.CaptureActivity": 1,
+    "com.meituan.android.scan.NewArActivity": 1,
+    "com.baidu.homework.common.camera.CameraManyQuestionsActivity": 1,
+    "com.fenbi.android.leo.imgsearch.sdk.activity.CheckCameraActivity": 1,
+    "com.xiaomi.scanner.app.ScanActivity": 1,
+    "com.qingqikeji.blackhorse.BlackHorseActivity": 1,
+    "com.hellobike.platform.scan.v2.NewPlatformScanActivity": 1,
+    "com.ss.android.lark.qrcode.ui.QRCodeScanActivity": 1,
+    "com.baidu.searchbox.godeye.CodeScannerActivity": 1,
+    "com.xunmeng.pinduoduo.activity.NewPageActivity": 1
   }
 }

@@ -29,8 +29,7 @@ public final class DashPowerService extends SystemService {
         final HandlerThread thread = new HandlerThread("DashPower", Process.THREAD_PRIORITY_BACKGROUND);
         thread.start();
         final Handler handler = new Handler(thread.getLooper());
-        final HandlerThread thermalThread =
-                new HandlerThread("DashThermal", Process.THREAD_PRIORITY_BACKGROUND);
+        final HandlerThread thermalThread = new HandlerThread("DashThermal");
         thermalThread.start();
         thermal = new ThermalBackend(getContext(), new Handler(thermalThread.getLooper()));
         publishBinderService(ThermalServiceContract.SERVICE_NAME, thermal);

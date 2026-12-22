@@ -18,7 +18,9 @@ import android.content.IntentFilter;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.UserInfo;
-import android.hardware.camera2.CameraManager;
+import android.hardware.usb.UsbManager;
+import android.os.BatteryManager;
+import android.os.BatteryManagerInternal;
 import android.os.Binder;
 import android.os.Build;
 import android.os.Bundle;
@@ -29,7 +31,6 @@ import android.os.Process;
 import android.os.ResultReceiver;
 import android.os.ShellCallback;
 import android.os.ShellCommand;
-import android.os.SystemClock;
 import android.os.UEventObserver;
 import android.os.UserHandle;
 import android.os.UserManager;
@@ -40,6 +41,7 @@ import android.view.Display;
 import com.android.server.LocalServices;
 import com.android.server.wm.ActivityTaskManagerInternal;
 
+import me.sandai.dashpower.ThermalConfigStore.Config;
 import me.sandai.power.ProfilePolicy;
 import me.sandai.power.ThermalRequest;
 
@@ -50,23 +52,19 @@ import java.io.FileDescriptor;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.PrintWriter;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.HashMap;
-import java.util.HashSet;
-import java.util.Iterator;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
-import java.util.function.IntFunction;
 
-/** Configuration and request state are guarded by this; queries/sysfs use the thermal worker. */
+/** The thermal worker owns settings, foreground state, sysfs requests and power leases. */
 final class ThermalBackend extends IDashThermalService.Stub {
     private static final String TAG = "DashThermal";
     private static final int WRITE_RETRY_MS = 1000;
@@ -82,44 +80,48 @@ final class ThermalBackend extends IDashThermalService.Stub {
     private final MtkThermalNotifier thermalNotifier;
     private final MtkPowerClient power;
     private final GamingPowerPolicy gamingPower;
-    private final Runnable gamingRefresh = this::refreshGaming;
     private final AppModePolicy appMode;
-    private final Runnable appModeRefresh = this::refreshAppMode;
+    private Runnable powerRefresh;
     private final UserManager users;
-    private final IntFunction<ThermalConfigStore> stores;
-    private final Map<String, String> groups = new HashMap<>();
+    private ThermalScenarioPolicy scenarios = ThermalScenarioPolicy.EMPTY;
     private final Map<Integer, Config> configs = new HashMap<>();
     private final Map<Integer, String> persistenceErrors = new HashMap<>();
     private final ThermalRequestState requests = new ThermalRequestState();
     private final Runnable[] retries = new Runnable[ThermalRequestState.RETRY_COUNT];
-    private final AtomicBoolean lifecycleCheckQueued = new AtomicBoolean();
     private final AtomicLong generation = new AtomicLong();
     private final Runnable refresh = this::recompute;
     private final Runnable writeRetry = this::retryFailedWrite;
-    private final Set<String> unavailableCameras = new HashSet<>();
-    private final UEventObserver powerSupplyObserver = new UEventObserver() {
-        @Override public void onUEvent(UEventObserver.UEvent event) { changed(); }
+    private final CameraState cameras;
+    private volatile boolean screenOn;
+    private String lowTempChargeError = "";
+    private String reverseChargeError = "";
+    private final Runnable lowTempChargeRefresh = () -> {
+        if (sampleLowTempCharge()) changed();
     };
-    private final CameraManager.AvailabilityCallback cameraAvailability =
-            new CameraManager.AvailabilityCallback() {
-                @Override public void onCameraAvailable(String cameraId) {
-                    synchronized (ThermalBackend.this) {
-                        unavailableCameras.remove(cameraId);
-                        if (unavailableCameras.isEmpty()) clearCameraRecordStateLocked();
+    private final Runnable reverseChargeRefresh = () -> {
+        if (sampleReverseCharge()) changed();
+    };
+    private final UEventObserver powerSupplyObserver = new UEventObserver() {
+        @Override public void onUEvent(UEvent event) {
+            String name = event.get("POWER_SUPPLY_NAME");
+            if ("usb".equals(name)) {
+                if (!worker.hasCallbacks(reverseChargeRefresh)) {
+                    worker.postDelayed(reverseChargeRefresh, 1000);
+                }
+            } else if ("battery".equals(name) && !screenOn) {
+                String status = event.get("POWER_SUPPLY_STATUS");
+                if (lowTempCharge || status == null || "Charging".equals(status)) {
+                    if (!worker.hasCallbacks(lowTempChargeRefresh)) {
+                        worker.postDelayed(lowTempChargeRefresh, 1000);
                     }
                 }
-
-                @Override public void onCameraUnavailable(String cameraId) {
-                    synchronized (ThermalBackend.this) {
-                        unavailableCameras.add(cameraId);
-                    }
-                }
-            };
+            }
+        }
+    };
     private volatile int currentUser;
-    private volatile boolean ready;
+    private boolean ready;
     private boolean forceNextRequest;
     private boolean writeRetryConsumed;
-    private PowerState powerState;
     private String lifecycleError = "not sampled";
     private String watcherError = "not started";
     private String cameraWatcherError = "not started";
@@ -132,101 +134,41 @@ final class ThermalBackend extends IDashThermalService.Stub {
     private int cameraElement = ThermalScenarioPolicy.OFF;
     private int cameraUser = -1;
     private boolean offHook;
-    private boolean lowTempCharge;
+    private volatile boolean lowTempCharge;
     private boolean reverseCharge;
 
-    private static final class Config {
-        boolean enabled = true;
-        boolean performanceMode;
-        final Map<String, Integer> overrides = new HashMap<>();
-
-        Config copy() {
-            Config copy = new Config();
-            copy.enabled = enabled;
-            copy.performanceMode = performanceMode;
-            copy.overrides.putAll(overrides);
-            return copy;
-        }
-    }
-
-    // Policies belong to the worker. Binder diagnostics only see committed, immutable snapshots.
-    private static final class PowerState {
-        final long gpuUntil;
-        final int gpuProfile;
-        final boolean gpuRestorePending;
-        final String gpuError;
-        final long appUntil;
-        final long appSettlingUntil;
-        final int appHint;
-        final int appPid;
-        final String appError;
-
-        PowerState(GamingPowerPolicy gpu, AppModePolicy app) {
-            gpuUntil = gpu.activeUntil();
-            gpuProfile = gpu.activeProfile();
-            gpuRestorePending = gpu.restorePending();
-            gpuError = gpu.error();
-            appUntil = app.activeUntil();
-            appSettlingUntil = app.settlingUntil();
-            appHint = app.activeHint();
-            appPid = app.activePid();
-            appError = app.error();
-        }
-    }
-
     ThermalBackend(Context context, Handler worker) {
-        this(context, worker, user -> new ThermalConfigStore(
-                new File(Environment.getDataSystemDeDirectory(user), "dash-thermal.json").toPath()));
-    }
-
-    ThermalBackend(Context context, Handler worker, IntFunction<ThermalConfigStore> stores) {
         this.context = context;
         this.worker = worker;
+        cameras = new CameraState(context, worker);
         appList = new MtkAppListClient(worker, this::changed);
         thermalNotifier = new MtkThermalNotifier(context.getSystemService(PowerManager.class));
         power = new MtkPowerClient(worker, this::powerDisconnected);
-        gamingPower = new GamingPowerPolicy(new GamingPowerPolicy.Transport() {
-            @Override public int acquire(int durationMs, int[] resources) throws Exception {
-                return power.acquireResources(durationMs, resources);
-            }
-            @Override public boolean release(int token) throws Exception {
-                return power.releaseResources(token);
-            }
-        }, new GptStateIo(new File(Environment.getDataSystemDirectory(),
-                "dash-gpt-state").toPath()), SystemClock::uptimeMillis);
-        appMode = new AppModePolicy(new AppModePolicy.Transport() {
-            @Override public int acquire(int hint, int pid, int durationMs) throws Exception {
-                return power.acquireAppMode(hint, pid, durationMs);
-            }
-            @Override public boolean release(int token) throws Exception {
-                return power.releaseResources(token);
-            }
-        }, SystemClock::uptimeMillis);
-        powerState = new PowerState(gamingPower, appMode);
-        this.stores = stores;
+        gamingPower = new GamingPowerPolicy(power, new GptStateIo(
+                new File(Environment.getDataSystemDirectory(), "dash-gpt-state").toPath()));
+        appMode = new AppModePolicy(power);
         users = context.getSystemService(UserManager.class);
     }
 
     void start() {
         worker.post(() -> {
-            updatePower(0, 0, 0, () -> true);
-            appList.start();
-            thermalNotifier.start();
-            LocalServices.getService(ActivityTaskManagerInternal.class)
-                    .registerResumedActivityListener(appList::changed);
-            startLifecycleObserver();
-            synchronized (this) { sampleLifecycle(); }
+            // Recover a same-boot GPT record even if the packaged policy cannot be loaded.
+            updatePower(0, 0, 0, () -> !ready);
             try {
                 JSONObject root = new JSONObject(Files.readString(
                         new File("/system_ext/etc/dash-power/thermal-packages.json").toPath()));
                 if (root.getInt("version") != 1) throw new IllegalStateException("Default schema");
-                JSONObject entries = root.getJSONObject("packages");
-                synchronized (this) {
-                    for (Iterator<String> it = entries.keys(); it.hasNext();) {
-                        String pkg = it.next();
-                        groups.put(pkg, entries.getString(pkg));
-                    }
-                }
+                scenarios = ThermalScenarioPolicy.fromJson(root);
+                appList.start();
+                thermalNotifier.start();
+                LocalServices.getService(ActivityTaskManagerInternal.class)
+                        .registerResumedActivityListener(appList::changed);
+                sampleLifecycle();
+                watcherError = "";
+                ThermalLifecycle.watch(worker, this::sampleLifecycle, e -> {
+                    watcherError = "Lifecycle observer stopped: " + e;
+                    Slog.e(TAG, watcherError, e);
+                });
                 currentUser = ActivityManager.getCurrentUser();
                 ActivityTaskManager.getInstance().registerTaskStackListener(new TaskStackListener() {
                     @Override public void onTaskStackChanged() { changed(); }
@@ -235,7 +177,7 @@ final class ThermalBackend extends IDashThermalService.Stub {
                     }
                     @Override public void onTaskFocusChanged(int taskId, boolean focused) { changed(); }
                     @Override public void onTaskRemoved(int taskId) { changed(); }
-                    @Override public void onTaskCreated(int taskId, android.content.ComponentName c) {
+                    @Override public void onTaskCreated(int taskId, ComponentName c) {
                         changed();
                     }
                     @Override public void onActivityPinned(String pkg, int userId, int taskId,
@@ -250,18 +192,23 @@ final class ThermalBackend extends IDashThermalService.Stub {
                 states.addAction(Intent.ACTION_USER_STOPPED);
                 states.addAction(Intent.ACTION_USER_REMOVED);
                 states.addAction(TelephonyManager.ACTION_PHONE_STATE_CHANGED);
+                states.addAction(UsbManager.ACTION_USB_PORT_CHANGED);
                 context.registerReceiverAsUser(new BroadcastReceiver() {
                     @Override public void onReceive(Context c, Intent i) {
+                        if (UsbManager.ACTION_USB_PORT_CHANGED.equals(i.getAction())) {
+                            // otg_enable_set() does not emit a usb power_supply uevent.
+                            worker.removeCallbacks(reverseChargeRefresh);
+                            worker.postDelayed(reverseChargeRefresh, 200);
+                            return;
+                        }
                         if (Intent.ACTION_USER_REMOVED.equals(i.getAction())
                                 || Intent.ACTION_USER_STOPPED.equals(i.getAction())) {
-                            synchronized (ThermalBackend.this) {
-                                int affectedUser = i.getIntExtra(Intent.EXTRA_USER_HANDLE, -1);
-                                if (Intent.ACTION_USER_REMOVED.equals(i.getAction())) {
-                                    configs.remove(affectedUser);
-                                    persistenceErrors.remove(affectedUser);
-                                }
-                                if (cameraUser == affectedUser) clearCameraRecordStateLocked();
+                            int affectedUser = i.getIntExtra(Intent.EXTRA_USER_HANDLE, -1);
+                            if (Intent.ACTION_USER_REMOVED.equals(i.getAction())) {
+                                configs.remove(affectedUser);
+                                persistenceErrors.remove(affectedUser);
                             }
+                            cameras.clear(affectedUser);
                         }
                         changed();
                     }
@@ -278,24 +225,19 @@ final class ThermalBackend extends IDashThermalService.Stub {
                     }
                 }, UserHandle.ALL, packages, null, worker);
                 powerSupplyObserver.startObserving("SUBSYSTEM=power_supply");
-                CameraManager cameras = context.getSystemService(CameraManager.class);
-                if (cameras == null) {
-                    synchronized (this) { cameraWatcherError = "camera service absent"; }
-                } else {
-                    try {
-                        cameras.registerAvailabilityCallback(cameraAvailability, worker);
-                        synchronized (this) { cameraWatcherError = ""; }
-                    } catch (RuntimeException e) {
-                        synchronized (this) { cameraWatcherError = e.toString(); }
-                    }
+                screenOn = context.getSystemService(PowerManager.class).isInteractive();
+                sampleLowTempCharge();
+                sampleReverseCharge();
+                try {
+                    cameras.start(this::changed);
+                    cameraWatcherError = "";
+                } catch (RuntimeException e) {
+                    cameraWatcherError = e.toString();
                 }
                 context.getSystemService(KeyguardManager.class)
                         .addKeyguardLockedStateListener(worker::post, locked -> changed());
-                synchronized (this) {
-                    // Request normal before tracking tasks, if the daemon is running.
-                    ready = true;
-                    requestProfile(ThermalScenarioPolicy.NORMAL, true);
-                }
+                // The first request, like every retry, must honor the user's enabled state.
+                ready = true;
                 changed();
             } catch (Exception e) {
                 fail(e);
@@ -303,12 +245,8 @@ final class ThermalBackend extends IDashThermalService.Stub {
         });
     }
 
-    synchronized void switching(int userId) {
+    void switching(int userId) {
         currentUser = userId;
-        if (cameraUser >= 0 && cameraUser != userId) {
-            UserInfo parent = users.getProfileParent(cameraUser);
-            if (parent == null || parent.id != userId) clearCameraRecordStateLocked();
-        }
         changed();
     }
 
@@ -332,6 +270,10 @@ final class ThermalBackend extends IDashThermalService.Stub {
             ComponentName focused = null;
             String why = "no-focused-app";
             boolean interactive = context.getSystemService(PowerManager.class).isInteractive();
+            if (screenOn != interactive) {
+                screenOn = interactive;
+                sampleLowTempCharge();
+            }
             if (!interactive) {
                 why = "screen-off";
             } else if (context.getSystemService(KeyguardManager.class).isKeyguardLocked()) {
@@ -353,9 +295,12 @@ final class ThermalBackend extends IDashThermalService.Stub {
                 }
             }
             StringBuilder eventFailures = new StringBuilder();
+            if (!lowTempChargeError.isEmpty()) eventFailures.append(lowTempChargeError);
+            if (!reverseChargeError.isEmpty()) {
+                if (eventFailures.length() != 0) eventFailures.append("; ");
+                eventFailures.append(reverseChargeError);
+            }
             boolean sampledOffHook = sampleOffHook(eventFailures);
-            boolean sampledLowTemp = readEventFlag(LOW_TEMP_CHARGE, eventFailures);
-            boolean sampledReverse = readEventFlag(REVERSE_CHARGE, eventFailures);
             ApplicationInfo metadata = null;
             if (appUser >= 0) {
                 try {
@@ -367,8 +312,7 @@ final class ThermalBackend extends IDashThermalService.Stub {
                     why = "no-focused-app";
                 } catch (RuntimeException e) {
                     appendEventFailure(eventFailures, "app metadata", e);
-                    // Classification is only needed for frame mode. Keep normal thermal policy
-                    // for the app if focus still matches; never act on a superseded foreground.
+                    // Keep package-based policy without PID or camera attribution if still focused.
                     if (!stillFocused(appUser, focused)) {
                         appUser = -1;
                         pkg = "";
@@ -376,64 +320,66 @@ final class ThermalBackend extends IDashThermalService.Stub {
                     }
                 }
             }
-            synchronized (this) {
-                if (!current.getAsBoolean()) return;
-                boolean userEnabled = config(user).enabled;
-                Config appConfig = userEnabled && appUser >= 0 ? config(appUser) : null;
-                boolean appEnabled = appConfig != null && appConfig.enabled;
-                int override = appEnabled
-                        ? appConfig.overrides.getOrDefault(pkg, ThermalProfiles.AUTO)
-                        : ThermalProfiles.AUTO;
-                ProfilePolicy policy = ProfilePolicy.choose(userEnabled, appUser >= 0,
-                        appEnabled, override);
-                String group = groups.getOrDefault(pkg, "unclassified");
-                // Only a classified automatic app needs a parent-mode lookup.
-                boolean performance = policy.source == ProfilePolicy.Source.AUTOMATIC
-                        && !"unclassified".equals(group) && config(modeUser(appUser)).performanceMode;
-                int camera = cameraUser == appUser ? cameraElement : ThermalScenarioPolicy.OFF;
-                ThermalRequest target = ThermalScenarioPolicy.resolve(policy, group, pkg,
-                        interactive, sampledOffHook, camera, performance, sampledLowTemp,
-                        sampledReverse);
-                switch (policy.source) {
-                    case DISABLED: why = "disabled"; break;
-                    case PROFILE_DISABLED: why = "profile-disabled"; break;
-                    case FIXED: why = "override"; break;
-                    default: break; // Keep the host's focus or idle reason.
+            int camera = ThermalScenarioPolicy.OFF;
+            if (cameraWatcherError.isEmpty()) {
+                try {
+                    camera = cameras.element(metadata);
+                } catch (RuntimeException e) {
+                    appendEventFailure(eventFailures, "camera", e);
                 }
-                foregroundPackage = pkg;
-                foregroundUser = appUser;
-                reason = why;
-                scenario = target.scenario;
-                offHook = sampledOffHook;
-                lowTempCharge = sampledLowTemp;
-                reverseCharge = sampledReverse;
-                if (!cameraWatcherError.isEmpty()) {
-                    appendEventFailure(eventFailures, "camera", cameraWatcherError);
-                }
-                eventError = eventFailures.toString();
-                boolean force = forceNextRequest;
-                forceNextRequest = false;
-                if (!requestProfile(target, force)) return;
-                if (policy.allowsResources(target, requests.running(), requests.requested())) {
-                    // GPU follows the live request; frame hints use balanced classification.
-                    gamingProfile = GamingPowerPolicy.level(target.profile);
-                    if (metadata != null) {
-                        appHint = AppModePolicy.select(
-                                metadata.category == ApplicationInfo.CATEGORY_GAME,
-                                ThermalScenarioPolicy.defaultProfile(group, pkg, false),
-                                policy.override);
-                        if (appHint != 0) appPid = appList.resumedPid(focused, metadata.uid);
-                    }
-                }
-                error = "";
+            } else {
+                appendEventFailure(eventFailures, "camera", cameraWatcherError);
             }
+            if (!current.getAsBoolean()) return;
+            boolean userEnabled = config(user).enabled;
+            Config appConfig = userEnabled && appUser >= 0 ? config(appUser) : null;
+            boolean appEnabled = appConfig != null && appConfig.enabled;
+            int override = appEnabled
+                    ? appConfig.overrides.getOrDefault(pkg, ThermalProfiles.AUTO)
+                    : ThermalProfiles.AUTO;
+            ProfilePolicy policy = ProfilePolicy.choose(userEnabled, appUser >= 0,
+                    appEnabled, override);
+            String group = scenarios.group(pkg);
+            // Only a classified automatic app needs a parent-mode lookup.
+            boolean performance = policy.source == ProfilePolicy.Source.AUTOMATIC
+                    && !"unclassified".equals(group) && config(modeUser(appUser)).performanceMode;
+            ThermalRequest target = scenarios.resolve(policy, group, pkg,
+                    focused == null ? null : focused.getClassName(), interactive, sampledOffHook,
+                    camera, performance, lowTempCharge, reverseCharge);
+            switch (policy.source) {
+                case DISABLED: why = "disabled"; break;
+                case PROFILE_DISABLED: why = "profile-disabled"; break;
+                case FIXED: why = "override"; break;
+                default: break; // Keep the host's focus or idle reason.
+            }
+            foregroundPackage = pkg;
+            foregroundUser = appUser;
+            reason = why;
+            scenario = target.scenario;
+            offHook = sampledOffHook;
+            cameraElement = camera;
+            cameraUser = camera == ThermalScenarioPolicy.OFF ? -1 : appUser;
+            eventError = eventFailures.toString();
+            boolean force = forceNextRequest;
+            forceNextRequest = false;
+            if (!requestProfile(target, force)) return;
+            if (policy.allowsResources(target, requests.running(), requests.requested())) {
+                // GPU follows the live request; frame hints use balanced classification.
+                gamingProfile = GamingPowerPolicy.level(target.profile);
+                if (metadata != null) {
+                    appHint = AppModePolicy.select(
+                            metadata.category == ApplicationInfo.CATEGORY_GAME,
+                            scenarios.defaultProfile(group, pkg, false),
+                            policy.override);
+                    if (appHint != 0) appPid = appList.resumedPid(focused, metadata.uid);
+                }
+            }
+            error = "";
         } catch (Exception e) {
             gamingProfile = 0;
             appPid = 0;
             appHint = 0;
-            synchronized (this) {
-                if (current.getAsBoolean()) fail(e);
-            }
+            if (current.getAsBoolean()) fail(e);
         } finally {
             updatePower(gamingProfile, appHint, appPid, current);
         }
@@ -453,40 +399,27 @@ final class ThermalBackend extends IDashThermalService.Stub {
     }
 
     private void updatePower(int profile, int hint, int pid, BooleanSupplier current) {
-        // Serialize resource releases/acquires on the worker, never under the configuration lock.
-        // Each policy rechecks generation before acquire if release or preparation took time.
-        if (current.getAsBoolean()) {
-            worker.removeCallbacks(gamingRefresh);
-            long delay = gamingPower.update(profile, current);
-            if (delay > 0) worker.postDelayed(gamingRefresh, delay);
-        }
-        if (current.getAsBoolean()) {
-            worker.removeCallbacks(appModeRefresh);
-            long delay = appMode.update(hint, pid, current);
-            if (delay > 0) worker.postDelayed(appModeRefresh, delay);
-        }
-        publishPowerState();
-    }
-
-    private synchronized void publishPowerState() {
-        powerState = new PowerState(gamingPower, appMode);
-    }
-
-    private void refreshGaming() {
-        if (ready) recompute();
-        else updatePower(0, 0, 0, () -> true);
-    }
-
-    private void refreshAppMode() {
-        if (ready) recompute();
-        else updatePower(0, 0, 0, () -> true);
+        if (!current.getAsBoolean()) return;
+        if (powerRefresh != null) worker.removeCallbacks(powerRefresh);
+        long gpu = gamingPower.update(profile, current);
+        if (!current.getAsBoolean()) return;
+        long app = appMode.update(hint, pid, current);
+        long delay = gpu == 0 ? app : app == 0 ? gpu : Math.min(gpu, app);
+        if (delay == 0 || !current.getAsBoolean()) return;
+        // Foreground, PID and settings changes invalidate this generation. A lease timer
+        // alone needs neither a window-manager query nor a full policy evaluation.
+        powerRefresh = () -> {
+            if (!current.getAsBoolean()) return;
+            if (ready) sampleLifecycle();
+            updatePower(profile, hint, pid, current);
+        };
+        worker.postDelayed(powerRefresh, delay);
     }
 
     private void powerDisconnected() {
         Slog.w(TAG, "MTK power disconnected");
         appMode.disconnected();
         gamingPower.disconnected();
-        publishPowerState();
         // connect() can discover a dead owner during an update: re-query without re-entering it.
         changed();
     }
@@ -508,11 +441,9 @@ final class ThermalBackend extends IDashThermalService.Stub {
     }
 
     private void retryFailedWrite() {
-        synchronized (this) {
-            sampleLifecycle();
-            if (!requests.running() || !writeRetryConsumed) return;
-            forceNextRequest = true;
-        }
+        sampleLifecycle();
+        if (!requests.running() || !writeRetryConsumed) return;
+        forceNextRequest = true;
         recompute();
     }
 
@@ -521,7 +452,7 @@ final class ThermalBackend extends IDashThermalService.Stub {
         writeRetryConsumed = false;
     }
 
-    private synchronized void fail(Exception e) {
+    private void fail(Exception e) {
         error = e.toString();
         reason = "error";
         Slog.e(TAG, "Thermal request failed; requesting normal", e);
@@ -547,6 +478,33 @@ final class ThermalBackend extends IDashThermalService.Stub {
         }
     }
 
+    private boolean isPowered() {
+        BatteryManagerInternal battery = LocalServices.getService(BatteryManagerInternal.class);
+        return battery == null || battery.isPowered(BatteryManager.BATTERY_PLUGGED_ANY);
+    }
+
+    private boolean sampleLowTempCharge() {
+        StringBuilder failures = new StringBuilder();
+        // Only screen-off rules 27/77 use this node. The driver logs every read at error level.
+        boolean low = !screenOn && (lowTempCharge || isPowered())
+                && readEventFlag(LOW_TEMP_CHARGE, failures);
+        String failure = failures.toString();
+        if (low == lowTempCharge && failure.equals(lowTempChargeError)) return false;
+        lowTempCharge = low;
+        lowTempChargeError = failure;
+        return true;
+    }
+
+    private boolean sampleReverseCharge() {
+        StringBuilder failures = new StringBuilder();
+        boolean reverse = readEventFlag(REVERSE_CHARGE, failures);
+        String failure = failures.toString();
+        if (reverse == reverseCharge && failure.equals(reverseChargeError)) return false;
+        reverseCharge = reverse;
+        reverseChargeError = failure;
+        return true;
+    }
+
     private static boolean readEventFlag(File node, StringBuilder failures) {
         try {
             String value = Files.readString(node.toPath()).trim();
@@ -568,47 +526,6 @@ final class ThermalBackend extends IDashThermalService.Stub {
         failures.append(source).append(": ").append(detail);
     }
 
-    // Called with this held. Camera availability is the authoritative crash/close fallback.
-    private void clearCameraRecordStateLocked() {
-        if (cameraElement == ThermalScenarioPolicy.OFF && cameraUser == -1) return;
-        cameraElement = ThermalScenarioPolicy.OFF;
-        cameraUser = -1;
-        changed();
-    }
-
-    private void startLifecycleObserver() {
-        synchronized (this) { watcherError = ""; }
-        Thread observer = new Thread(() -> {
-            try {
-                Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND);
-                long sample = ThermalLifecycle.sample();
-                while (true) {
-                    if (lifecycleCheckQueued.compareAndSet(false, true)) {
-                        worker.post(() -> {
-                            lifecycleCheckQueued.set(false);
-                            synchronized (ThermalBackend.this) { sampleLifecycle(); }
-                        });
-                    }
-                    // No backend lock is held across the native futex wait.
-                    ThermalLifecycle.awaitChange(sample);
-                    sample = ThermalLifecycle.sample();
-                }
-            } catch (Exception e) {
-                worker.post(() -> {
-                    synchronized (ThermalBackend.this) {
-                        watcherError = "Lifecycle observer stopped: " + e;
-                        sampleLifecycle();
-                        Slog.e(TAG, watcherError, e);
-                    }
-                });
-                // Stop on failure: unavailable native access must not become a retry spin.
-            }
-        }, "DashThermalLifecycle");
-        observer.setDaemon(true);
-        observer.start();
-    }
-
-    // Called only on the thermal worker, with this held.
     private long sampleLifecycle() {
         long sample = -1;
         try {
@@ -618,7 +535,9 @@ final class ThermalBackend extends IDashThermalService.Stub {
         } catch (Exception e) {
             lifecycleError = e.toString();
         }
-        if (requests.observe(sample)) lifecycleChanged();
+        // Only a live restart needs the watch-ready retries, not an already running
+        // daemon when our boot-completed listener first attaches.
+        if (requests.observe(sample) && ready) lifecycleChanged();
         return sample;
     }
 
@@ -633,12 +552,10 @@ final class ThermalBackend extends IDashThermalService.Stub {
             for (int i = 0; i < retries.length; i++) {
                 final int index = i;
                 retries[i] = () -> {
-                    synchronized (ThermalBackend.this) {
-                        sampleLifecycle();
-                        if (!requests.claimRetry(epoch, index)) return;
-                        // Retain the force if a concurrent policy event invalidates the query.
-                        forceNextRequest = true;
-                    }
+                    sampleLifecycle();
+                    if (!requests.claimRetry(epoch, index)) return;
+                    // Retain the force if a concurrent policy event invalidates the query.
+                    forceNextRequest = true;
                     recompute();
                 };
                 worker.postDelayed(retries[i], ThermalRequestState.retryDelayMillis(i));
@@ -648,11 +565,9 @@ final class ThermalBackend extends IDashThermalService.Stub {
     }
 
     private void resync() {
-        synchronized (this) {
-            sampleLifecycle();
-            requests.resync();
-            lifecycleChanged();
-        }
+        sampleLifecycle();
+        requests.resync();
+        lifecycleChanged();
     }
 
     private void writeProfile(ThermalRequest request, boolean force) throws IOException {
@@ -675,45 +590,19 @@ final class ThermalBackend extends IDashThermalService.Stub {
         }
     }
 
-    private int defaultProfile(String pkg, boolean performance) {
-        String group = groups.getOrDefault(pkg, "unclassified");
-        return ThermalScenarioPolicy.defaultProfile(group, pkg, performance);
-    }
-
     private Config config(int user) throws Exception {
         Config config = configs.get(user);
-        if (config != null) return config;
-        config = new Config();
-        byte[] bytes = stores.apply(user).read();
-        if (bytes != null) {
-            JSONObject root = new JSONObject(new String(bytes, StandardCharsets.UTF_8));
-            if (root.getInt("version") != 1) throw new IllegalStateException("User schema");
-            config.enabled = root.getBoolean("enabled");
-            config.performanceMode = root.optBoolean("performanceMode", false);
-            JSONObject overrides = root.getJSONObject("overrides");
-            for (Iterator<String> it = overrides.keys(); it.hasNext();) {
-                String pkg = it.next();
-                int id = overrides.getInt(pkg);
-                if (!ThermalProfiles.selectable(id) || id == ThermalProfiles.AUTO) {
-                    throw new IllegalStateException("Invalid saved profile " + id);
-                }
-                config.overrides.put(pkg, id);
-            }
+        if (config == null) {
+            config = ThermalConfigStore.read(user);
+            configs.put(user, config);
         }
-        configs.put(user, config);
         return config;
     }
 
     private void save(int user, Config config) throws Exception {
-        JSONObject root = new JSONObject();
-        root.put("version", 1);
-        root.put("enabled", config.enabled);
-        root.put("performanceMode", config.performanceMode);
-        root.put("overrides", new JSONObject(config.overrides));
         try {
-            stores.apply(user).write(root.toString().getBytes(StandardCharsets.UTF_8));
+            ThermalConfigStore.write(user, config);
         } catch (IOException e) {
-            // Rename may already have published the new bytes. Reconcile, never promise rollback.
             configs.remove(user);
             persistenceErrors.put(user, e.toString());
             changed();
@@ -767,8 +656,28 @@ final class ThermalBackend extends IDashThermalService.Stub {
         throw new SecurityException("PowerKeeper compatibility package required");
     }
 
+    private <T> T onWorker(int user, Callable<T> operation) {
+        enforce(user); // Check the Binder caller before dispatching as system_server.
+        FutureTask<T> task = new FutureTask<>(() -> {
+            if (users.getUserInfo(user) == null) throw new IllegalArgumentException("Unknown user");
+            return operation.call();
+        });
+        if (worker.getLooper().isCurrentThread()) task.run();
+        else if (!worker.post(task)) throw new IllegalStateException("Thermal worker unavailable");
+        try {
+            return task.get(5, TimeUnit.SECONDS);
+        } catch (ExecutionException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof RuntimeException) throw (RuntimeException) cause;
+            throw new IllegalStateException(cause);
+        } catch (InterruptedException | TimeoutException e) {
+            task.cancel(false);
+            if (e instanceof InterruptedException) Thread.currentThread().interrupt();
+            throw new IllegalStateException(e);
+        }
+    }
+
     private void installed(int user, String pkg) throws Exception {
-        if (users.getUserInfo(user) == null) throw new IllegalArgumentException("Unknown user");
         if (pkg == null || pkg.isEmpty()) throw new IllegalArgumentException("Package required");
         context.getPackageManager().getApplicationInfoAsUser(pkg, 0, user);
     }
@@ -779,19 +688,16 @@ final class ThermalBackend extends IDashThermalService.Stub {
     }
 
     // The compact reads share permissions, config and effective mode with full diagnostics.
-    @Override public synchronized Bundle getSchedulingState(int user) {
+    @Override public Bundle getSchedulingState(int user) {
         return getSettingsState(user, true);
     }
 
-    @Override public synchronized Bundle getPerformanceModeState(int user) {
+    @Override public Bundle getPerformanceModeState(int user) {
         return getSettingsState(user, false);
     }
 
     private Bundle getSettingsState(int user, boolean scheduling) {
-        enforce(user);
-        long identity = Binder.clearCallingIdentity();
-        try {
-            if (users.getUserInfo(user) == null) throw new IllegalArgumentException("Unknown user");
+        return onWorker(user, () -> {
             Config config = config(user);
             Bundle out = new Bundle();
             putModeState(out, user, config);
@@ -801,11 +707,7 @@ final class ThermalBackend extends IDashThermalService.Stub {
                 putOverrides(out, config);
             }
             return out;
-        } catch (Exception e) {
-            throw new IllegalStateException(e);
-        } finally {
-            Binder.restoreCallingIdentity(identity);
-        }
+        });
     }
 
     private void putModeState(Bundle out, int user, Config config) throws Exception {
@@ -821,11 +723,8 @@ final class ThermalBackend extends IDashThermalService.Stub {
         out.putBundle(ThermalServiceContract.KEY_OVERRIDES, overrides);
     }
 
-    @Override public synchronized Bundle getState(int user) {
-        enforce(user);
-        long identity = Binder.clearCallingIdentity();
-        try {
-            if (users.getUserInfo(user) == null) throw new IllegalArgumentException("Unknown user");
+    @Override public Bundle getState(int user) {
+        return onWorker(user, () -> {
             Config config = config(user);
             Bundle out = new Bundle();
             out.putInt("version", API_VERSION);
@@ -840,16 +739,13 @@ final class ThermalBackend extends IDashThermalService.Stub {
             out.putString("appStateError", appList.error());
             out.putLong("thermalNotifySentCycles", thermalNotifier.sentCycles());
             out.putString("thermalNotifyError", thermalNotifier.error());
-            long now = SystemClock.uptimeMillis();
-            boolean gpuRequested = now < powerState.gpuUntil;
-            int gpuProfile = gpuRequested ? powerState.gpuProfile : 0;
-            boolean appRequested = now < powerState.appUntil;
-            int appHint = appRequested ? powerState.appHint : 0;
-            int appPid = appRequested ? powerState.appPid : 0;
-            boolean appSettling = now < powerState.appSettlingUntil;
-            out.putBoolean("gptRequested", gpuRequested);
-            out.putBoolean("gptRestorePending", powerState.gpuRestorePending);
-            out.putString("gptError", powerState.gpuError);
+            int gpuProfile = gamingPower.profile();
+            int appPid = appMode.requestedPid();
+            int appHint = appPid == 0 ? 0 : appMode.activeHint();
+            boolean appSettling = appMode.settling();
+            out.putBoolean("gptRequested", gpuProfile != 0);
+            out.putBoolean("gptRestorePending", gamingPower.restorePending());
+            out.putString("gptError", gamingPower.error());
             out.putInt("gamingPowerProfile", gpuProfile);
             out.putInt("powerProfile", gpuProfile);
             out.putInt("dramFloorOpp", ThermalProfiles.dramFloorOpp(gpuProfile));
@@ -857,9 +753,9 @@ final class ThermalBackend extends IDashThermalService.Stub {
             out.putInt("appModePid", appPid);
             out.putInt("gameModePid", appHint == AppModePolicy.GAME_HINT ? appPid : 0);
             out.putBoolean("appModeSettling", appSettling);
-            out.putString("appModeError", powerState.appError);
+            out.putString("appModeError", appMode.error());
             out.putBoolean("gameModeSettling", appSettling);
-            out.putString("gameModeError", powerState.appError);
+            out.putString("gameModeError", appMode.error());
             out.putString("persistenceError", persistenceErrors.getOrDefault(user, ""));
             out.putInt("currentUserId", currentUser);
             out.putInt("foregroundUserId", foregroundUser == user ? user : -1);
@@ -870,41 +766,34 @@ final class ThermalBackend extends IDashThermalService.Stub {
             out.putString(ThermalServiceContract.KEY_ERROR, error);
             out.putString("eventError", eventError);
             out.putInt("scenarioId", scenario);
-            out.putInt("cameraElement", cameraElement);
-            out.putInt("cameraUserId", cameraUser);
+            out.putInt("cameraElement", cameraUser == user
+                    ? cameraElement : ThermalScenarioPolicy.OFF);
+            out.putInt("cameraUserId", cameraUser == user ? cameraUser : -1);
             out.putBoolean("offHook", offHook);
             out.putBoolean("lowTempCharge", lowTempCharge);
             out.putBoolean("reverseCharge", reverseCharge);
             out.putIntArray("selectableProfiles", ThermalProfiles.selectableIds());
             putOverrides(out, config);
             return out;
-        } catch (Exception e) {
-            throw new IllegalStateException(e);
-        } finally {
-            Binder.restoreCallingIdentity(identity);
-        }
+        });
     }
 
-    @Override public synchronized Bundle getAppPolicy(int user, String pkg) {
-        enforce(user);
-        long identity = Binder.clearCallingIdentity();
-        try {
+    @Override public Bundle getAppPolicy(int user, String pkg) {
+        return onWorker(user, () -> {
             installed(user, pkg);
             Config config = config(user);
             int override = config.overrides.getOrDefault(pkg, ThermalProfiles.AUTO);
             Bundle out = new Bundle();
-            out.putInt("defaultProfile", defaultProfile(pkg, config(modeUser(user)).performanceMode));
+            String group = scenarios.group(pkg);
+            int defaultProfile = scenarios.defaultProfile(group, pkg,
+                    config(modeUser(user)).performanceMode);
+            out.putInt("defaultProfile", defaultProfile);
             out.putInt(ThermalServiceContract.KEY_OVERRIDE_PROFILE, override);
             out.putInt(ThermalServiceContract.KEY_SELECTED_PROFILE, override == ThermalProfiles.AUTO
-                    ? defaultProfile(pkg, config(modeUser(user)).performanceMode) : override);
-            out.putString(ThermalServiceContract.KEY_STOCK_GROUP,
-                    groups.getOrDefault(pkg, "unclassified"));
+                    ? defaultProfile : override);
+            out.putString(ThermalServiceContract.KEY_STOCK_GROUP, group);
             return out;
-        } catch (Exception e) {
-            throw new IllegalStateException(e);
-        } finally {
-            Binder.restoreCallingIdentity(identity);
-        }
+        });
     }
 
     // Managed-profile apps follow their parent user's mode; their app overrides stay separate.
@@ -913,66 +802,56 @@ final class ThermalBackend extends IDashThermalService.Stub {
         return parent == null ? user : parent.id;
     }
 
-    @Override public synchronized void setPerformanceMode(int user, boolean enabled) {
-        enforce(user);
-        long identity = Binder.clearCallingIdentity();
-        try {
-            if (users.getUserInfo(user) == null) throw new IllegalArgumentException("Unknown user");
+    @Override public void setPerformanceMode(int user, boolean enabled) {
+        onWorker(user, () -> {
             if (modeUser(user) != user) throw new IllegalArgumentException("Use parent user mode");
             Config updated = config(user).copy();
             updated.performanceMode = enabled;
             save(user, updated);
             changed();
-        } catch (Exception e) {
-            throw new IllegalStateException(e);
-        } finally {
-            Binder.restoreCallingIdentity(identity);
-        }
+            return null;
+        });
     }
 
-    @Override public synchronized void notifyCameraRecordState(
+    @Override public void notifyCameraRecordState(
             boolean recording, int quality, int fps) {
         enforcePowerKeeperCompat();
-        cameraElement = ThermalScenarioPolicy.cameraRecordElement(recording, quality, fps);
-        cameraUser = cameraElement == ThermalScenarioPolicy.OFF
-                ? -1 : UserHandle.getUserId(Binder.getCallingUid());
-        changed();
+        int user = UserHandle.getCallingUserId();
+        worker.post(() -> {
+            try {
+                cameras.record(user, recording, quality, fps);
+            } catch (RuntimeException e) {
+                Slog.w(TAG, "Cannot attribute camera recording", e);
+            }
+            changed();
+        });
     }
 
-    @Override public synchronized void setAppProfile(int user, String pkg, int id) {
-        enforce(user);
-        if (!ThermalProfiles.selectable(id)) throw new IllegalArgumentException("Unsupported profile");
-        long identity = Binder.clearCallingIdentity();
-        try {
+    @Override public void setAppProfile(int user, String pkg, int id) {
+        onWorker(user, () -> {
+            if (!ThermalProfiles.selectable(id)) {
+                throw new IllegalArgumentException("Unsupported profile");
+            }
             installed(user, pkg);
             Config updated = config(user).copy();
             ProfilePolicy.setOverride(updated.overrides, pkg, id);
             save(user, updated);
             changed();
-        } catch (Exception e) {
-            throw new IllegalStateException(e);
-        } finally {
-            Binder.restoreCallingIdentity(identity);
-        }
+            return null;
+        });
     }
 
-    @Override public synchronized void setEnabled(int user, boolean enabled) {
-        enforce(user);
-        long identity = Binder.clearCallingIdentity();
-        try {
-            if (users.getUserInfo(user) == null) throw new IllegalArgumentException("Unknown user");
+    @Override public void setEnabled(int user, boolean enabled) {
+        onWorker(user, () -> {
             Config updated = config(user).copy();
             updated.enabled = enabled;
             save(user, updated);
             changed();
-        } catch (Exception e) {
-            throw new IllegalStateException(e);
-        } finally {
-            Binder.restoreCallingIdentity(identity);
-        }
+            return null;
+        });
     }
 
-    private synchronized void removePackage(int user, String pkg) {
+    private void removePackage(int user, String pkg) {
         try {
             Config previous = config(user);
             if (!previous.overrides.containsKey(pkg)) return;
@@ -1055,7 +934,7 @@ final class ThermalBackend extends IDashThermalService.Stub {
                                 resources[i] = Integer.decode(args[i]);
                             }
                             int token = powerCommand(() -> power.acquireResources(
-                                    duration, resources), true);
+                                    0, duration, resources), true);
                             if (token <= 0) throw new IllegalStateException(
                                     "MTK PowerHAL rejected request: " + token);
                             getOutPrintWriter().println(token);

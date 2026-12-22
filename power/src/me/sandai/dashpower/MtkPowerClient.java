@@ -42,7 +42,7 @@ final class MtkPowerClient implements PowerPolicy.Transport {
     }
 
     /** Resource/value pairs use the retained vendor's PERF_RES_* contract; duration is finite. */
-    int acquireResources(int durationMs, int[] resources) throws RemoteException {
+    int acquireResources(int previous, int durationMs, int[] resources) throws RemoteException {
         requireDuration(durationMs);
         if (resources == null || resources.length == 0 || (resources.length & 1) != 0) {
             throw new IllegalArgumentException("Resource/value pairs required");
@@ -50,7 +50,16 @@ final class MtkPowerClient implements PowerPolicy.Transport {
         final int[] request = resources.clone();
         final IMtkPowerService owner = connect();
         final long expires = SystemClock.uptimeMillis() + durationMs;
-        final int handle = owner.perfLockAcquire(0, durationMs, request,
+        int previousHandle = 0;
+        if (previous != 0) {
+            PowerHandleRegistry.Lease<IMtkPowerService> lease =
+                    leases.take(previous, SystemClock.uptimeMillis());
+            if (lease == null || lease.owner != owner) {
+                throw new RequestNotSentException("Resource lease expired");
+            }
+            previousHandle = lease.handle;
+        }
+        final int handle = owner.perfLockAcquire(previousHandle, durationMs, request,
                 Process.myPid(), Process.myTid());
         final int token = remember(owner, handle, expires);
         Slog.d("DashPower", "acquire resources=" + (request.length / 2) + " duration="

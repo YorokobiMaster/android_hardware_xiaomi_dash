@@ -3,6 +3,13 @@
  */
 package me.sandai.dashpower;
 
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+import java.util.HashMap;
+import java.util.Map;
+
 import me.sandai.power.ProfilePolicy;
 import me.sandai.power.ScenarioTable;
 import me.sandai.power.ThermalRequest;
@@ -89,30 +96,67 @@ final class ThermalScenarioPolicy {
         {702,18, 0, 98, 98,  0,  0, 99, 0, 0, 0, 0,  0, 99},
     });
 
-    static ThermalRequest resolve(ProfilePolicy policy, String group, String pkg,
+    static final ThermalScenarioPolicy EMPTY = new ThermalScenarioPolicy(false);
+
+    private final Map<String, String> groups = new HashMap<>();
+    private final Map<String, Integer> activities = new HashMap<>();
+    private final boolean videoChatEnabled;
+
+    private ThermalScenarioPolicy(boolean videoChatEnabled) {
+        this.videoChatEnabled = videoChatEnabled;
+    }
+
+    static ThermalScenarioPolicy fromJson(JSONObject root) throws JSONException {
+        ThermalScenarioPolicy policy = new ThermalScenarioPolicy(
+                root.optBoolean("videoChatEnabled", true));
+        JSONObject packages = root.getJSONObject("packages");
+        for (String pkg : packages.keySet()) {
+            policy.groups.put(pkg, packages.getString(pkg));
+        }
+        // PowerKeeper param2 overlays the base groups independently of the 14/64 switch.
+        JSONArray videoChat = root.optJSONArray("videoChatPackages");
+        for (int i = 0; videoChat != null && i < videoChat.length(); i++) {
+            policy.groups.put(videoChat.getString(i), "videochat");
+        }
+        JSONObject activities = root.optJSONObject("activities");
+        if (activities != null) {
+            for (String name : activities.keySet()) {
+                policy.activities.put(name, activities.getInt(name));
+            }
+        }
+        return policy;
+    }
+
+    String group(String pkg) {
+        return groups.getOrDefault(pkg, "unclassified");
+    }
+
+    ThermalRequest resolve(ProfilePolicy policy, String group, String pkg, String activity,
             boolean interactive, boolean offHook, int camera, boolean performance,
             boolean lowTempCharge, boolean reverseCharge) {
         return policy.resolve(NORMAL, () -> {
             if (policy.source == ProfilePolicy.Source.GLOBAL) {
                 // Global events remain active without an eligible foreground.
-                return select("unclassified", "", interactive, offHook, OFF,
+                return select("unclassified", "", null, interactive, offHook, OFF,
                         false, lowTempCharge, reverseCharge);
             }
-            return select(group, pkg, interactive, offHook, camera,
+            return select(group, pkg, activity, interactive, offHook, camera,
                     performance && !"unclassified".equals(group), lowTempCharge, reverseCharge);
         });
     }
 
-    static int defaultProfile(String group, String pkg, boolean performance) {
-        return select(group, pkg, true, false, OFF,
+    int defaultProfile(String group, String pkg, boolean performance) {
+        return select(group, pkg, null, true, false, OFF,
                 performance && !"unclassified".equals(group), false, false).profile;
     }
 
-    static ThermalRequest select(String group, String pkg, boolean interactive, boolean offHook,
-            int camera, boolean performance, boolean lowTempCharge, boolean reverseCharge) {
-        // High FPS activity, special scenario and playback FPS have no input source.
+    private ThermalRequest select(String group, String pkg, String activity, boolean interactive,
+            boolean offHook, int camera, boolean performance, boolean lowTempCharge,
+            boolean reverseCharge) {
+        // SpecialCScenario and playback FPS require independent vendor events.
         int scenario = RULES.state()
                 .set(Input.FOREGROUND, foregroundElement(group))
+                .set(Input.HIGH_FPS_ACTIVITY, activities.getOrDefault(activity, 97))
                 .set(Input.INTERACTIVE, interactive ? ON : OFF)
                 .set(Input.CALL, offHook ? ON : OFF)
                 .set(Input.CAMERA, camera)
@@ -123,14 +167,14 @@ final class ThermalScenarioPolicy {
                 .set(Input.REVERSE_CHARGE, reverseCharge ? ON : OFF)
                 .set(Input.SPTM, OFF)
                 .match();
-        return new ThermalRequest(scenario, mapToProfile(scenario, "videochat".equals(group)));
+        return new ThermalRequest(scenario, mapToProfile(scenario, videoChatEnabled));
     }
 
     static int cameraRecordElement(boolean recording, int quality, int fps) {
         if (!recording) return OFF;
-        // FKVideoReceiver: 4K60 -> 1; 4K30 and 8K -> 2; other modes -> off.
-        if (quality == 8 && fps == 60) return 1;
-        if (quality == 8 || quality == 3001) return 2;
+        // FKVideoReceiver groups 4K60 with 8K, not with other 4K modes.
+        if (quality == 8) return fps == 60 ? 2 : 1;
+        if (quality == 3001) return 2;
         return OFF;
     }
 
@@ -161,7 +205,7 @@ final class ThermalScenarioPolicy {
 
     private static int mapToProfile(int scenario, boolean videoChatEnabled) {
         if (scenario == 0) return 0;
-        // Classic Xiaomi shit: OS4.0.4.0 gives Douyin (28) the same thermal settings as video (11).
+        // HyperOS 4 maps Douyin (28) and video (11) to equivalent thermal parameters.
         if (scenario == 28) return 11;
         int high = scenario / 100;
         int low = scenario % 100;
@@ -187,6 +231,4 @@ final class ThermalScenarioPolicy {
         }
         return high * 100 + low;
     }
-
-    private ThermalScenarioPolicy() {}
 }

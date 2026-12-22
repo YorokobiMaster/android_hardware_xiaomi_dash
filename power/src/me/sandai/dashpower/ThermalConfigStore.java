@@ -3,118 +3,83 @@
  */
 package me.sandai.dashpower;
 
+import android.os.Environment;
+import android.os.FileUtils;
+import android.util.AtomicFile;
+
+import org.json.JSONException;
+import org.json.JSONObject;
+
+import java.io.File;
+import java.io.FileOutputStream;
 import java.io.IOException;
-import java.nio.ByteBuffer;
-import java.nio.channels.FileChannel;
-import java.nio.file.Files;
-import java.nio.file.LinkOption;
-import java.nio.file.NoSuchFileException;
-import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
-import java.nio.file.StandardOpenOption;
-import java.nio.file.attribute.BasicFileAttributes;
-import java.nio.file.attribute.PosixFilePermissions;
-import java.util.Set;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.Map;
 
-/** Caller serializes access. A successful write acknowledges durable storage, not actuation. */
-class ThermalConfigStore {
-    private final Path base;
-    private final Path pending;
-    private final Path backup;
+/** Per-user settings, read and committed on the thermal worker. */
+final class ThermalConfigStore {
+    static final class Config {
+        boolean enabled = true;
+        boolean performanceMode;
+        final Map<String, Integer> overrides = new HashMap<>();
 
-    ThermalConfigStore(Path base) {
-        this.base = base.toAbsolutePath();
-        pending = this.base.resolveSibling(this.base.getFileName() + ".new");
-        backup = this.base.resolveSibling(this.base.getFileName() + ".bak");
+        Config copy() {
+            Config copy = new Config();
+            copy.enabled = enabled;
+            copy.performanceMode = performanceMode;
+            copy.overrides.putAll(overrides);
+            return copy;
+        }
     }
 
-    byte[] read() throws IOException {
-        recover();
-        return present(base) ? Files.readAllBytes(base) : null;
+    private static AtomicFile file(int user) {
+        return new AtomicFile(new File(Environment.getDataSystemDeDirectory(user),
+                "dash-thermal.json"));
     }
 
-    void write(byte[] bytes) throws IOException {
-        recover();
-        boolean published = false;
-        // Open the directory before touching the candidate, never after publishing it.
-        try (FileChannel directory = FileChannel.open(base.getParent(), StandardOpenOption.READ)) {
-            try (FileChannel file = FileChannel.open(pending,
-                    Set.of(StandardOpenOption.WRITE, StandardOpenOption.CREATE_NEW),
-                    PosixFilePermissions.asFileAttribute(
-                            PosixFilePermissions.fromString("rw-------")))) {
-                ByteBuffer buffer = ByteBuffer.wrap(bytes);
-                while (buffer.hasRemaining()) {
-                    if (writeChunk(file, buffer) <= 0) throw new IOException("Write made no progress");
-                }
-                forceFile(file);
+    static Config read(int user) throws IOException, JSONException {
+        AtomicFile file = file(user);
+        Config config = new Config();
+        if (!file.exists()) return config;
+        JSONObject root = new JSONObject(new String(file.readFully(), StandardCharsets.UTF_8));
+        if (root.getInt("version") != 1) throw new IllegalStateException("User schema");
+        config.enabled = root.getBoolean("enabled");
+        config.performanceMode = root.optBoolean("performanceMode", false);
+        JSONObject overrides = root.getJSONObject("overrides");
+        for (String pkg : overrides.keySet()) {
+            int id = overrides.getInt(pkg);
+            if (!ThermalProfiles.selectable(id) || id == ThermalProfiles.AUTO) {
+                throw new IllegalStateException("Invalid saved profile " + id);
             }
-            move(pending, base);
-            published = true;
-            forceDirectory(directory);
-        } catch (IOException e) {
-            if (published) throw new PublishedWriteException(uncertain(e));
-            // An incomplete .new is never authoritative; recover() discards it on the next call.
+            config.overrides.put(pkg, id);
+        }
+        return config;
+    }
+
+    static void write(int user, Config config) throws IOException, JSONException {
+        byte[] bytes = new JSONObject()
+                .put("version", 1)
+                .put("enabled", config.enabled)
+                .put("performanceMode", config.performanceMode)
+                .put("overrides", new JSONObject(config.overrides))
+                .toString().getBytes(StandardCharsets.UTF_8);
+        AtomicFile file = file(user);
+        FileOutputStream out = file.startWrite();
+        try {
+            if (FileUtils.setPermissions(out.getFD(), 0600, -1, -1) != 0) {
+                throw new IOException("Cannot secure thermal settings");
+            }
+            out.write(bytes);
+            file.finishWrite(out);
+        } catch (IOException | RuntimeException e) {
+            file.failWrite(out);
             throw e;
         }
-    }
-
-    private void recover() throws IOException {
-        if (present(backup)) {
-            boolean published = false;
-            try (FileChannel directory = FileChannel.open(base.getParent(), StandardOpenOption.READ)) {
-                Files.setPosixFilePermissions(backup, PosixFilePermissions.fromString("rw-------"));
-                try (FileChannel file = FileChannel.open(backup, StandardOpenOption.READ)) {
-                    forceFile(file);
-                }
-                move(backup, base);
-                published = true;
-                forceDirectory(directory);
-            } catch (IOException e) {
-                if (published) throw uncertain(e);
-                throw e;
-            }
+        // AtomicFile logs a failed rename instead of propagating it to the caller.
+        if (!Arrays.equals(bytes, file.readFully())) {
+            throw new IOException("Thermal settings were not published");
         }
-        Files.deleteIfExists(pending);
-    }
-
-    private static boolean present(Path path) throws IOException {
-        try {
-            if (!Files.readAttributes(path, BasicFileAttributes.class,
-                    LinkOption.NOFOLLOW_LINKS).isRegularFile()) {
-                throw new IOException("Not a regular configuration file: " + path);
-            }
-            return true;
-        } catch (NoSuchFileException e) {
-            return false;
-        }
-    }
-
-    /** The bytes supplied to write() are visible, but their durability was not confirmed. */
-    static final class PublishedWriteException extends IOException {
-        PublishedWriteException(IOException cause) {
-            super(cause.getMessage(), cause);
-        }
-    }
-
-    private IOException uncertain(IOException cause) {
-        return new IOException("Persistence unconfirmed for " + base
-                + ": replacement is visible but directory sync/close failed; no rollback", cause);
-    }
-
-    // Package-private fault seams; production still uses real NIO files and channels throughout.
-    int writeChunk(FileChannel file, ByteBuffer buffer) throws IOException {
-        return file.write(buffer);
-    }
-
-    void forceFile(FileChannel file) throws IOException {
-        file.force(true);
-    }
-
-    void move(Path from, Path to) throws IOException {
-        Files.move(from, to, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-    }
-
-    void forceDirectory(FileChannel directory) throws IOException {
-        directory.force(true);
     }
 }
