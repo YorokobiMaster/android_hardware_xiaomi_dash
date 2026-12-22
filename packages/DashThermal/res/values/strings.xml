@@ -11,6 +11,7 @@
     <string name="search_apps_hint">Search apps</string>
     <string name="action_show_system">Show system</string>
     <string name="action_hide_system">Hide system</string>
+    <string name="action_reset_automatic">Reset to automatic</string>
     <string name="filter_all_apps">All apps</string>
     <string name="filter_modified">Modified</string>
     <string name="service_unavailable">Scheduling service unavailable</string>

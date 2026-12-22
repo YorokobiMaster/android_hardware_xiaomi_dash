@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+     Copyright (C) 2026 YorokobiMaster
+
+     SPDX-License-Identifier: Apache-2.0
+-->
+<menu xmlns:android="http://schemas.android.com/apk/res/android">
+    <item
+        android:id="@+id/action_reset_automatic"
+        android:icon="@drawable/ic_reset"
+        android:showAsAction="always"
+        android:title="@string/action_reset_automatic"
+        android:tooltipText="@string/action_reset_automatic"
+        android:visible="false" />
+</menu>

@@ -9,6 +9,8 @@ import android.content.pm.PackageManager;
 import android.graphics.drawable.Drawable;
 import android.os.Bundle;
 import android.view.LayoutInflater;
+import android.view.Menu;
+import android.view.MenuItem;
 import android.view.View;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -31,6 +33,7 @@ public class AppDetailActivity extends CollapsingToolbarBaseActivity {
     static final int RESULT_UNCONFIRMED = RESULT_FIRST_USER;
     static final String EXTRA_PACKAGE = "packageName";
     static final String EXTRA_POLICY = "policy";
+    private static final int AUTO = -1;
     private static final String STATE_RESULT_CODE = "resultCode";
     private static final String STATE_RESULT = "result";
 
@@ -57,7 +60,7 @@ public class AppDetailActivity extends CollapsingToolbarBaseActivity {
         void save(String packageName, int profileId) {
             saving = true;
             client.setAppProfile(packageName, profileId, success -> {
-                if (success) {
+                if (success && profileId != AUTO) {
                     // The acknowledged manual choice is itself the effective profile, even 0.
                     final Bundle policy = new Bundle();
                     policy.putInt(ThermalServiceContract.KEY_OVERRIDE_PROFILE, profileId);
@@ -66,11 +69,12 @@ public class AppDetailActivity extends CollapsingToolbarBaseActivity {
                     return;
                 }
 
-                // The file may have been replaced before a persistence error was reported.
+                // AUTO clears the override; only the service knows the resulting profile.
+                // Also read back failed writes, which may have already replaced the file.
                 client.getAppPolicy(packageName, new ThermalServiceClient.PolicyCallback() {
                     @Override
                     public void onPolicy(Bundle policy) {
-                        complete(RESULT_UNCONFIRMED, policy);
+                        complete(success && policy != null ? RESULT_OK : RESULT_UNCONFIRMED, policy);
                     }
 
                     @Override
@@ -96,6 +100,7 @@ public class AppDetailActivity extends CollapsingToolbarBaseActivity {
     private final Map<Integer, ImageView> mRadios = new HashMap<>();
 
     private String mPackageName;
+    private boolean mHasOverride;
     private int mSelectedProfile = -1;
     private int mPolicyRequest;
     private View mUnknownOption;
@@ -151,6 +156,29 @@ public class AppDetailActivity extends CollapsingToolbarBaseActivity {
         } else {
             loadHeader();
         }
+    }
+
+    @Override
+    public boolean onCreateOptionsMenu(Menu menu) {
+        getMenuInflater().inflate(R.menu.app_detail_menu, menu);
+        return true;
+    }
+
+    @Override
+    public boolean onPrepareOptionsMenu(Menu menu) {
+        menu.findItem(R.id.action_reset_automatic)
+                .setVisible(mHasOverride)
+                .setEnabled(mOptionsContainer.isEnabled());
+        return super.onPrepareOptionsMenu(menu);
+    }
+
+    @Override
+    public boolean onOptionsItemSelected(MenuItem item) {
+        if (item.getItemId() == R.id.action_reset_automatic) {
+            onProfileSelected(AUTO);
+            return true;
+        }
+        return super.onOptionsItemSelected(item);
     }
 
     @Override
@@ -343,6 +371,7 @@ public class AppDetailActivity extends CollapsingToolbarBaseActivity {
             return;
         }
         showAvailable();
+        mHasOverride = policy.getInt(ThermalServiceContract.KEY_OVERRIDE_PROFILE, AUTO) != AUTO;
         final int previous = mSelectedProfile;
         mSelectedProfile = ThermalProfiles.canon(policy.getInt(
                 ThermalServiceContract.KEY_SELECTED_PROFILE, 0));
@@ -402,6 +431,7 @@ public class AppDetailActivity extends CollapsingToolbarBaseActivity {
 
     private void setOptionsEnabled(boolean enabled) {
         mOptionsContainer.setEnabled(enabled);
+        invalidateOptionsMenu();
         for (int i = 0; i < mOptionsContainer.getChildCount(); i++) {
             final View child = mOptionsContainer.getChildAt(i);
             child.setEnabled(enabled);
@@ -424,6 +454,7 @@ public class AppDetailActivity extends CollapsingToolbarBaseActivity {
 
     private void showUnavailable() {
         mPolicyRequest++;
+        mHasOverride = false;
         setOptionsEnabled(false);
         mHeader.setVisibility(View.GONE);
         mOptionsContainer.setVisibility(View.GONE);
